@@ -168,6 +168,8 @@ export class VaultUiStateStore {
   private readonly composerText: JsonRepository<PersistedComposerTextState> | null;
   private readonly scopeId: string;
   private readonly memberScopeIds: string[];
+  private indexedCommentThreads: VaultUiState["commentThreads"];
+  private readonly commentsByProviderSession = new Map<string, CommentThreadState>();
 
   constructor(
     file: string,
@@ -215,6 +217,7 @@ export class VaultUiStateStore {
 
   get(): VaultUiState {
     const state = this.data.read();
+    this.updateCommentIndex(state.commentThreads);
     const composerText = this.composerText?.read();
     const {
       scopes: _scopes,
@@ -246,6 +249,31 @@ export class VaultUiStateStore {
       ...(Array.isArray(hiddenTags) ? { hiddenTags } : {}),
       ...(Array.isArray(inboxTodos) ? { inboxTodos } : {}),
     });
+  }
+
+  getCommentThreads(): Record<string, CommentThreadState> {
+    const threads = this.data.read().commentThreads;
+    this.updateCommentIndex(threads);
+    return structuredClone(threads ?? {});
+  }
+
+  refreshCommentIndex(): void {
+    this.updateCommentIndex(this.data.read().commentThreads);
+  }
+
+  getCommentByProviderSession(sessionId: string): Readonly<CommentThreadState> | null {
+    return this.commentsByProviderSession.get(sessionId) ?? null;
+  }
+
+  private updateCommentIndex(threads: VaultUiState["commentThreads"]): void {
+    if (threads === this.indexedCommentThreads) return;
+    this.indexedCommentThreads = threads;
+    this.commentsByProviderSession.clear();
+    for (const thread of Object.values(threads ?? {})) {
+      const id = thread.providerSessionId;
+      if (id && !this.commentsByProviderSession.has(id))
+        this.commentsByProviderSession.set(id, thread);
+    }
   }
 
   private flattenCombinedScope(): void {
@@ -545,16 +573,21 @@ export class VaultUiStateStore {
   /** Expire only old read comments; unread, generating, and failed threads require user action. */
   pruneReadComments(now = Date.now()): number {
     const cutoff = now - READ_COMMENT_RETENTION_MS;
-    return this.data.transact((state) => {
-      let removed = 0;
+    const removed = this.data.transact((state) => {
+      let count = 0;
+      let retained: VaultUiState["commentThreads"];
       for (const [id, thread] of Object.entries(state.commentThreads ?? {})) {
         if (thread.status === "read" && thread.createdAt < cutoff) {
-          delete state.commentThreads?.[id];
-          removed += 1;
+          retained ??= { ...state.commentThreads };
+          delete retained[id];
+          count += 1;
         }
       }
-      return { result: removed, changed: removed > 0 };
+      if (retained) state.commentThreads = retained;
+      return { result: count, changed: count > 0 };
     });
+    if (removed) this.refreshCommentIndex();
+    return removed;
   }
 }
 
@@ -664,7 +697,7 @@ function patchCommentThreads(
   current: Record<string, CommentThreadState> | undefined,
   patch: Record<string, CommentThreadState | null>,
 ): Record<string, CommentThreadState> {
-  const out = structuredClone(current ?? {});
+  const out = { ...current };
   for (const [rawKey, value] of Object.entries(patch)) {
     const key = rawKey.trim();
     if (!key) continue;

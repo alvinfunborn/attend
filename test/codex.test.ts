@@ -26,6 +26,16 @@ describe("parseCodexTranscript (RolloutLine schema)", () => {
     });
   });
 
+  it("keeps the task start's subsecond timestamp when Codex truncates the payload", () => {
+    const timestamp = "2026-05-08T10:00:01.123Z";
+    const raw = jsonl({
+      timestamp,
+      type: "event_msg",
+      payload: { type: "task_started", turn_id: "turn-live", started_at: 1_778_234_401 },
+    });
+    expect(parseCodexTranscript("rollout.jsonl", raw).activeStartedAt).toBe(Date.parse(timestamp));
+  });
+
   it("restores the latest turn's model and effort from turn_context", () => {
     const raw = jsonl(
       {

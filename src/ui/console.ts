@@ -159,6 +159,7 @@ export interface ConsoleView {
   modelDefaults?: Partial<Record<string, ModelDefaults>>;
   /** global tag list used by the sidebar manager + per-session assignment */
   tags: string[];
+  tagBindingCounts?: Record<string, number>;
   /** vault-owned browser-independent preferences and message UI state. */
   vaultState?: VaultUiState;
   /** Application-layer encryption mode for remote tunnels. */
@@ -2082,6 +2083,9 @@ export function renderConsole(v: ConsoleView): string {
   const modelWarningsJson = JSON.stringify(v.modelWarnings ?? {}).replace(/</g, "\\u003c");
   const modelDefaultsJson = JSON.stringify(v.modelDefaults ?? {}).replace(/</g, "\\u003c");
   const tagsJson = JSON.stringify(v.tags).replace(/</g, "\\u003c");
+  const tagBindingEntriesJson = JSON.stringify(
+    v.tagBindingCounts ? Object.entries(v.tagBindingCounts) : null,
+  ).replace(/</g, "\\u003c");
   const vaultStateJson = JSON.stringify(v.vaultState ?? {}).replace(/</g, "\\u003c");
   const e2eeJson = JSON.stringify(v.e2ee ?? { enabled: false }).replace(/</g, "\\u003c");
   const changelogJson = JSON.stringify(v.changelogMarkdown).replace(/</g, "\\u003c");
@@ -2621,7 +2625,7 @@ export function renderConsole(v: ConsoleView): string {
     <header class="tagmanager-header">
       <div class="tagmanager-heading">
         <div class="tagaction-title" id="tagManagerTitle">Tags</div>
-        <div class="tagmanager-subtitle" id="tagManagerIntro">Bind counts cover all chats in this Attend instance.</div>
+        <div class="tagmanager-subtitle" id="tagManagerIntro">Counts include saved bindings to chats outside the sidebar.</div>
       </div>
       <button id="tagManagerClose" class="workstats-close" type="button" aria-label="Close tag manager"></button>
     </header>
@@ -2710,6 +2714,7 @@ window.__OPENCODE_MODELS__ = ${opencodeModelsJson};
 window.__MODEL_WARNINGS__ = ${modelWarningsJson};
 window.__MODEL_DEFAULTS__ = ${modelDefaultsJson};
 window.__TAGS__ = ${tagsJson};
+window.__TAG_BINDING_ENTRIES__ = ${tagBindingEntriesJson};
 window.__VAULT_STATE__ = ${vaultStateJson};
 window.__E2EE__ = ${e2eeJson};
 window.__CHANGELOG__ = ${changelogJson};
@@ -2736,6 +2741,7 @@ window.__CHANGELOG__ = ${changelogJson};
   var DEFAULT_NEW_DIR = window.__DEFAULT_NEW_DIR__ || '';
   var PAGE_TITLE = window.__PAGE_TITLE__ || 'Attend — console';
   var TAGS = window.__TAGS__ || [];
+  var savedTagBindingCounts = window.__TAG_BINDING_ENTRIES__ ? Object.fromEntries(window.__TAG_BINDING_ENTRIES__) : null;
   var VAULT_STATE = window.__VAULT_STATE__ || {};
   var VENDORS = window.__VENDORS__ || [];
   var CLAUDE_MODELS = window.__CLAUDE_MODELS__ || [];
@@ -2890,6 +2896,7 @@ window.__CHANGELOG__ = ${changelogJson};
     MODEL_WARNINGS = view.modelWarnings || {};
     MODEL_DEFAULTS = view.modelDefaults || {};
     TAGS = view.tags || [];
+    savedTagBindingCounts = view.tagBindingCounts || null;
     VAULT_STATE = view.vaultState || {};
     COMMENT_INDEX_EPOCH = '';
     COMMENT_INDEX_AT = 0;
@@ -2953,6 +2960,8 @@ window.__CHANGELOG__ = ${changelogJson};
     return existing===cur || existing.pendingNew || existing.pendingFork || existing.pendingScheduled || (existing.clientBranchId && !existing.providerSessionId);
   }
   function mergeIndexedSession(existing,indexedSession){
+    // The transcript scan can finish after the bus has closed this turn.
+    if(indexedSession.generating && isFinishedTurnStart(existing,indexedSession.generatingStartedAt)) return existing;
     // Provider transcripts are rewritten throughout a live turn. Their
     // scan-derived activity must not make a generating card jump on each block.
     var preserveGenerating=!!existing.generating;
@@ -3044,6 +3053,7 @@ window.__CHANGELOG__ = ${changelogJson};
     if(Array.isArray(res.knownDirs)) DIRS = res.knownDirs;
     if(typeof res.defaultNewDir==='string') DEFAULT_NEW_DIR = res.defaultNewDir;
     if(Array.isArray(res.tags)) TAGS = res.tags;
+    savedTagBindingCounts = res.tagBindingCounts || null;
     hydrateHiddenTags(res);
     applyVaultSessionTitles();
     syncSchedules(SCHEDULES,true);
@@ -3115,6 +3125,10 @@ window.__CHANGELOG__ = ${changelogJson};
     if(Array.isArray(res.tags)){
       if(!sameStringList(TAGS,res.tags)) tagsAffected=true;
       TAGS=res.tags;
+    }
+    if(res.tagBindingCounts){
+      savedTagBindingCounts=res.tagBindingCounts;
+      tagsAffected=true;
     }
     if(hydrateHiddenTags(res)) tagsAffected=true;
     applyVaultSessionTitles();
@@ -5636,6 +5650,10 @@ window.__CHANGELOG__ = ${changelogJson};
       });
     });
     return counts;
+  }
+  function tagBindingCount(tag, displayedCounts){
+    if(!savedTagBindingCounts) return displayedCounts['tag:'+tag]||0;
+    return Object.prototype.hasOwnProperty.call(savedTagBindingCounts,tag)?savedTagBindingCounts[tag]:0;
   }
   function tagTheme(def){
     if(def && def.kind==='vendor') return vendorTheme(def.value||def.label);
@@ -13651,7 +13669,7 @@ window.__CHANGELOG__ = ${changelogJson};
       .then(function(res){
         if(!operationIsCurrent(operation)) return;
         if(!res.ok) throw new Error('tag order failed');
-        setGlobalTags(res.tags || next);
+        setGlobalTags(res.tags || next,res.tagBindingCounts);
       })
       .catch(function(){ if(operationIsCurrent(operation)) setGlobalTags(prevTags); });
   }
@@ -13911,9 +13929,12 @@ window.__CHANGELOG__ = ${changelogJson};
       chip.setAttribute('data-tag-preview-key',def.key);
       chip.title=def.title||def.label;
       var btn=el('button','gtagbtn',def.label);
-      var count=tagCounts[def.key]||0;
+      var savedBindings=hidden&&!!savedTagBindingCounts;
+      var count=savedBindings?tagBindingCount(def.value,tagCounts):(tagCounts[def.key]||0);
+      var countLabel=count+(savedBindings?' saved binding':' session')+(count===1?'':'s');
       btn.appendChild(el('span','gtagcount',String(count)));
-      btn.setAttribute('aria-label',def.label+' · '+count+' session'+(count===1?'':'s')+(pinned?' · pinned':'')+(hidden?' · hidden':''));
+      if(savedBindings) chip.title=def.label+' · '+countLabel;
+      btn.setAttribute('aria-label',def.label+' · '+countLabel+(pinned?' · pinned':'')+(hidden?' · hidden':''));
       btn.draggable=false;
       btn.onclick=function(ev){
         ev.stopPropagation();
@@ -13978,8 +13999,9 @@ window.__CHANGELOG__ = ${changelogJson};
       wrap.appendChild(hiddenShelf);
     }
   }
-  function setGlobalTags(tags){
+  function setGlobalTags(tags,bindingCounts){
     TAGS = Array.isArray(tags) ? tags.slice() : [];
+    if(bindingCounts) savedTagBindingCounts=bindingCounts;
     var tagOrder={};
     TAGS.forEach(function(tag, idx){ tagOrder[tag]=idx; });
     function orderedKnownTags(list){
@@ -14013,7 +14035,7 @@ window.__CHANGELOG__ = ${changelogJson};
     serializeMutation('global-tags','catalog',function(){
       return fetch('/tags',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({name:name})})
         .then(function(r){return r.json();});
-    }).then(function(res){ if(!operationIsCurrent(operation)||!res.ok) return; inp.value=''; globalTagDraft=''; globalTagEditing = false; setGlobalTags(res.tags||[]); })
+    }).then(function(res){ if(!operationIsCurrent(operation)||!res.ok) return; inp.value=''; globalTagDraft=''; globalTagEditing = false; setGlobalTags(res.tags||[],res.tagBindingCounts); })
       .catch(function(){});
   }
   function restoreTagState(tags, sessionTags, focusSnapshot){
@@ -14103,24 +14125,24 @@ window.__CHANGELOG__ = ${changelogJson};
     return tag.toLowerCase().indexOf(byId('tagManagerSearch').value.trim().toLowerCase())>=0;
   }
   function visibleManagerTags(counts){
-    counts=counts||tagSessionCounts();
+    counts=counts||(savedTagBindingCounts?{}:tagSessionCounts());
     var range=managerRange();
     var shown=TAGS.filter(function(tag){
       if(!managerNameMatches(tag)) return false;
-      var count=counts['tag:'+tag]||0;
+      var count=tagBindingCount(tag,counts);
       if(tagManagerRangeMode) return range.valid&&count>=range.min&&count<=range.max;
       return !tagManagerBindCounts.size||tagManagerBindCounts.has(count);
     });
     var sort=byId('tagManagerSort').value;
     return shown.sort(function(a,b){
-      var diff=(counts['tag:'+a]||0)-(counts['tag:'+b]||0);
+      var diff=tagBindingCount(a,counts)-tagBindingCount(b,counts);
       return (sort==='bind-asc'?diff:sort==='bind-desc'?-diff:0)||a.localeCompare(b);
     });
   }
   function renderManagerBindFilters(counts){
     var host=byId('tagManagerBinds'), facets={}, values=new Set([0,1]);
     TAGS.forEach(function(tag){
-      var count=counts['tag:'+tag]||0; values.add(count);
+      var count=tagBindingCount(tag,counts); values.add(count);
       if(managerNameMatches(tag)) facets[count]=(facets[count]||0)+1;
     });
     tagManagerBindCounts.forEach(function(count){ values.add(count); });
@@ -14145,7 +14167,7 @@ window.__CHANGELOG__ = ${changelogJson};
   }
   function renderTagManager(){
     if(!byId('tagManager').open) return;
-    var list=byId('tagManagerList'), counts=tagSessionCounts();
+    var list=byId('tagManagerList'), counts=savedTagBindingCounts?{}:tagSessionCounts();
     tagManagerSelected.forEach(function(tag){ if(TAGS.indexOf(tag)<0) tagManagerSelected.delete(tag); });
     renderManagerBindFilters(counts);
     list.innerHTML='';
@@ -14161,10 +14183,11 @@ window.__CHANGELOG__ = ${changelogJson};
         mark.textContent=''; mark.appendChild(svgIcon(selected?'check':'tag')); syncTagManagerControls();
       };
       row.appendChild(mark); row.appendChild(el('span','tagmanager-name',tag));
-      var count=counts['tag:'+tag]||0;
+      var count=tagBindingCount(tag,counts);
       var badge=el('span','tagmanager-count',String(count));
-      badge.setAttribute('aria-label',count+' chats here');
-      row.title=tag+' · '+count+' chats here'; row.appendChild(badge);
+      var countLabel=count+' saved binding'+(count===1?'':'s');
+      badge.setAttribute('aria-label',countLabel);
+      row.title=tag+' · '+countLabel; row.appendChild(badge);
       list.appendChild(row);
     });
     if(!shown.length) list.appendChild(el('p','tagmanager-help',tagManagerRangeMode&&!managerRange().valid?'Enter a valid bind range.':TAGS.length?'No matching tags. Reset filters to see all tags.':'No tags yet.'));
@@ -14216,7 +14239,7 @@ window.__CHANGELOG__ = ${changelogJson};
       SESS.forEach(removeBindings); removeBindings(cur);
       newSessionTags=newSessionTags.filter(function(tag){ return action!=='delete'||names.indexOf(tag)<0; });
       if(action==='delete') names.forEach(forgetGlobalTagDisplayState);
-      setGlobalTags(res.tags||[]); syncOpenHeader(); renderNewTagPicker();
+      setGlobalTags(res.tags||[],res.tagBindingCounts); syncOpenHeader(); renderNewTagPicker();
       tagManagerSelected.clear();
     }).catch(function(){ showToast('Could not update tags. Please retry.','warn'); })
       .finally(function(){ tagManagerBusy=false; renderTagManager(); });
@@ -14224,13 +14247,13 @@ window.__CHANGELOG__ = ${changelogJson};
   function openGlobalTagAction(tag){
     tag=normalizeTag(tag);
     if(!tag) return;
-    var count=tagSessionCounts()['tag:'+tag]||0;
+    var count=tagBindingCount(tag,savedTagBindingCounts?{}:tagSessionCounts());
     pendingGlobalTagAction=tag;
     var modal=byId('tagAction');
     byId('tagActionTitle').textContent='Manage tag “'+tag+'”';
     var clearButton=byId('tagActionClear');
-    var clearDescription='Keep this tag, but remove it from all chats currently using it.';
-    clearButton.textContent='Remove from '+count+' chat'+(count===1?'':'s');
+    var clearDescription=isTagHidden(tag)?'Remove all saved bindings and delete this hidden tag.':'Keep this tag, but remove it from all chats currently using it.';
+    clearButton.textContent='Remove '+count+' binding'+(count===1?'':'s');
     clearButton.setAttribute('data-tooltip',clearDescription);
     clearButton.setAttribute('aria-description',clearDescription);
     clearButton.hidden=count===0;
@@ -14263,7 +14286,7 @@ window.__CHANGELOG__ = ${changelogJson};
     serializeMutation('global-tags','catalog',function(){
       return fetch('/tags/clear-session-bindings',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({name:tag})})
         .then(function(r){return r.json();});
-    }).then(function(res){ if(!operationIsCurrent(operation)) return; if(!res.ok) throw new Error('tag binding clear failed'); setGlobalTags(res.tags||TAGS); })
+    }).then(function(res){ if(!operationIsCurrent(operation)) return; if(!res.ok) throw new Error('tag binding clear failed'); setGlobalTags(res.tags||TAGS,res.tagBindingCounts); })
       .catch(function(){ if(operationIsCurrent(operation)) restoreTagState(prev.tags, prev.sessionTags, prev.focus); });
   }
   function deleteGlobalTag(tag){
@@ -14275,7 +14298,7 @@ window.__CHANGELOG__ = ${changelogJson};
     serializeMutation('global-tags','catalog',function(){
       return fetch('/tags?name='+encodeURIComponent(tag),{method:'DELETE'})
         .then(function(r){return r.json();});
-    }).then(function(res){ if(!operationIsCurrent(operation)) return; if(!res.ok) throw new Error('tag delete failed'); setGlobalTags(res.tags||TAGS); forgetGlobalTagDisplayState(tag); })
+    }).then(function(res){ if(!operationIsCurrent(operation)) return; if(!res.ok) throw new Error('tag delete failed'); setGlobalTags(res.tags||TAGS,res.tagBindingCounts); forgetGlobalTagDisplayState(tag); })
       .catch(function(){ if(operationIsCurrent(operation)) restoreTagState(prev.tags, prev.sessionTags, prev.focus); });
   }
   function toggleFilterTag(tag){
@@ -14332,7 +14355,7 @@ window.__CHANGELOG__ = ${changelogJson};
         if(!operationIsCurrent(operation)) return {ok:true,stale:true};
         if(!res.ok) return;
         s.tags = res.sessionTags || [];
-        setGlobalTags(res.tags || TAGS);
+        setGlobalTags(res.tags || TAGS,res.tagBindingCounts);
         if(cur && cur.sessionId===s.sessionId){ cur.tags = s.tags.slice(); syncOpenHeader(); }
         return res;
       }).catch(function(){ return operationIsCurrent(operation) ? undefined : {ok:true,stale:true}; });
@@ -15071,6 +15094,7 @@ window.__CHANGELOG__ = ${changelogJson};
     if(!on) cur.lastAssistantOutputAt=null;
     if(on && viewVisit && viewVisit.sessionId===cur.sessionId) viewVisit.wasGenerating=true;
     applyGenerating(cur);
+    headerSig(cur);
   }
   // Queue advancement is server-owned. A terminal event only updates this tab;
   // the server starts the next queued turn even when this session is in the background.
@@ -19371,6 +19395,9 @@ window.__CHANGELOG__ = ${changelogJson};
     var n=Number(res.startedAt[sessionId]);
     return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
   }
+  function isFinishedTurnStart(s, startedAt){
+    return !!(s._lastTurnFinishedAt && (Number(startedAt)||0)<=s._lastTurnFinishedAt);
+  }
   var LIVE_END_GRACE_MS = 1500;
   function canRecoverTurnEnd(){
     return !!(!genStart || (Date.now() - genStart) >= LIVE_END_GRACE_MS);
@@ -19420,6 +19447,7 @@ window.__CHANGELOG__ = ${changelogJson};
       if(s.clientBranchId){
         Object.keys(clientSessionIds).some(function(providerId){
           if(clientSessionIds[providerId]!==s.clientBranchId) return false;
+          if(isFinishedTurnStart(s,liveStartedAt(res,providerId))) return false;
           if(!s.providerSessionId){
             bindProviderSessionId(s,providerId);
             flushPendingSessionTags(s);
@@ -19437,6 +19465,12 @@ window.__CHANGELOG__ = ${changelogJson};
       s.queueParked=!!(queueInfo&&queueInfo.parked===true);
       syncSessionQueueBadge(s);
       var wasGenerating=!!s.generating;
+      var reportedStartedAt=liveStartedAt(res,liveId);
+      if(active[liveId] && isFinishedTurnStart(s,reportedStartedAt)){
+        // A stale active entry says nothing about a newer turn already visible here.
+        if(!wasGenerating) delete active[liveId];
+        return;
+      }
       // /chat/abort can resolve just before the next live snapshot drops the
       // session from the active set. Do not let that stale snapshot resurrect the
       // stopped turn and erase lastGenerationStoppedByUser via beginTurn().
@@ -19450,7 +19484,7 @@ window.__CHANGELOG__ = ${changelogJson};
       if(live && !wasGenerating && !wasAwaiting) s._runEpoch=Math.max(0,Number(s._runEpoch)||0)+1;
       if(live) s._runAcknowledgedEpoch=Math.max(Number(s._runAcknowledgedEpoch)||0,Number(s._runEpoch)||0);
       if(live){ s._awaitingLiveStart=false; s._awaitingLiveStartAt=null; }
-      var startedAt=live ? liveStartedAt(res, liveId) : 0;
+      var startedAt=live ? reportedStartedAt : 0;
       var keepLocal = s===cur && turnActive;
       var keepPendingStart = wasGenerating && (!!(s.pendingFork && s.pendingFork.materializing) || sessionAwaitingLiveStart(s));
       var keepGrace = s===cur && !turnActive && wasGenerating && !live && !canRecoverSessionTurnEnd(s);
@@ -19494,7 +19528,7 @@ window.__CHANGELOG__ = ${changelogJson};
     }
     var curLiveId=providerSessionId(cur);
     if(cur && curLiveId && (active[curLiveId] || sessionAwaitingLiveStart(cur)) && !turnActive){
-      beginTurn(liveStartedAt(res, curLiveId) || Date.now());
+      beginTurn(cur.generatingStartedAt || liveStartedAt(res, curLiveId) || Date.now());
     }
   }
   function syncCurrentLiveState(s){
@@ -19686,22 +19720,25 @@ window.__CHANGELOG__ = ${changelogJson};
   }
   function reduceLatestLiveSnapshotEvent(sessionId, clientSessionId, ev, emittedAt){
     if(!sessionId || !ev || !latestLiveSnapshot) return;
-    var starts=ev.kind==='user_turn_started' || ev.kind==='queued_turn_started' || ev.kind==='queued_turn_steered';
+    var starts=ev.kind==='user_turn_started' || ev.kind==='queued_turn_started';
+    var steers=ev.kind==='queued_turn_steered';
     var ends=ev.kind==='result' || ev.kind==='error';
     var activity=(ev.kind==='assistant_text' && !!ev.text) || ev.kind==='tool_use' || ev.kind==='tool_result';
-    if(!starts && !ends && !activity) return;
+    if(!starts && !steers && !ends && !activity) return;
     var active=Array.isArray(latestLiveSnapshot.active) ? latestLiveSnapshot.active.slice() : [];
     var startedAt=Object.assign({}, latestLiveSnapshot.startedAt||{});
     var lastAssistantAt=Object.assign({},latestLiveSnapshot.lastAssistantAt||{});
     var clientSessionIds=Object.assign({}, latestLiveSnapshot.clientSessionIds||{});
     var idx=active.indexOf(sessionId);
-    if(starts){
+    if(starts || steers){
       if(idx<0) active.push(sessionId);
-      if(!startedAt[sessionId]) startedAt[sessionId]=Number(emittedAt)||Date.now();
+      if(starts || !startedAt[sessionId]) startedAt[sessionId]=Number(ev.startedAt)||emittedAt;
       if(clientSessionId) clientSessionIds[sessionId]=clientSessionId;
     } else if(ends) {
       if(idx>=0) active.splice(idx,1);
       delete startedAt[sessionId];
+      delete lastAssistantAt[sessionId];
+      delete clientSessionIds[sessionId];
     }
     if(activity) lastAssistantAt[sessionId]=Number(emittedAt)||Date.now();
     latestLiveSnapshot=Object.assign({}, latestLiveSnapshot, {active:active,startedAt:startedAt,lastAssistantAt:lastAssistantAt,clientSessionIds:clientSessionIds});
@@ -19746,12 +19783,23 @@ window.__CHANGELOG__ = ${changelogJson};
     var emittedAt=Number(message&&message.emittedAt)||Date.now();
     if(!sessionId || !ev) return;
     if(onCommentBusEvent(message)) return;
+    var s=clientSessionId ? findSessionByClientId(clientSessionId) : findSessionById(sessionId);
+    if(!s) s=findSessionById(sessionId);
+    if(s){
+      var finishedAt=Number(s._lastTurnFinishedAt)||0;
+      if(ev.kind==='result' || ev.kind==='error'){
+        if(emittedAt<=finishedAt || emittedAt<liveStartedAt(latestLiveSnapshot,sessionId)) return;
+        s._lastTurnFinishedAt=emittedAt;
+      } else if(ev.kind==='user_turn_started' || ev.kind==='queued_turn_started'){
+        if((Number(ev.startedAt)||emittedAt)<finishedAt) return;
+      } else if(ev.kind==='queued_turn_steered' || (ev.kind==='sync' && ev.turnActive)){
+        if(isFinishedTurnStart(s,ev.startedAt||ev.steeredAt||emittedAt)) return;
+      }
+    }
     // Keep the cached SSE snapshot current with deltas between periodic snapshots.
     // In particular, result/error must remove the session immediately so opening
     // it cannot re-project an older "active" snapshot after the turn has ended.
     reduceLatestLiveSnapshotEvent(sessionId, clientSessionId, ev, emittedAt);
-    var s=clientSessionId ? findSessionByClientId(clientSessionId) : findSessionById(sessionId);
-    if(!s) s=findSessionById(sessionId);
     if(!s){
       var orphaned=orphanBusEvents[sessionId] || [];
       orphaned.push(message);

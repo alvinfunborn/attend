@@ -2745,7 +2745,7 @@ describe("renderConsole", () => {
     expect(html).toContain("textContent='Manage tag “'+tag+'”';");
     expect(html).not.toContain("Move to Hidden");
     expect(html).not.toContain("Restore tag");
-    expect(html).toContain("textContent='Remove from '+count+' chat'+(count===1?'':'s');");
+    expect(html).toContain("textContent='Remove '+count+' binding'+(count===1?'':'s');");
     expect(html).toContain("setAttribute('data-tooltip',clearDescription);");
     expect(html).toContain("setAttribute('aria-description',clearDescription);");
     expect(html).toContain("clearButton.hidden=count===0;");

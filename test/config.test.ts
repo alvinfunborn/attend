@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { isLoopbackHost, resolveConfig } from "../src/config.js";
 import { scopeIdForRoots } from "../src/core/scope.js";
 import { resolveClaudeBin } from "../src/core/vendor/detect.js";
@@ -35,6 +35,7 @@ const ENV_KEYS = [
 ];
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   for (const k of ENV_KEYS) delete process.env[k];
 });
 
@@ -155,6 +156,37 @@ describe("resolveConfig precedence", () => {
     expect(resolveConfig({ positionals: [] }).codexBin).toBe("D:\\Scoop\\persist\\npm\\codex.cmd");
   });
 
+  it("uses the active Codex home and shares an index only for matching session directories", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "attend-codex-home-"));
+    try {
+      vi.stubEnv("CODEX_HOME", undefined);
+      const defaults = resolveConfig({ positionals: [] });
+      vi.stubEnv("CODEX_HOME", root);
+      const custom = resolveConfig({ positionals: [] });
+      expect(custom.codexSessions).toBe(path.join(root, "sessions"));
+      expect(custom.sessionIndex).not.toBe(defaults.sessionIndex);
+      expect(resolveConfig({ positionals: ["/another-vault"] }).sessionIndex).toBe(
+        custom.sessionIndex,
+      );
+
+      const sessions = path.join(root, "sessions");
+      const aliasHome = path.join(root, "alias");
+      fs.mkdirSync(sessions);
+      fs.mkdirSync(aliasHome);
+      fs.symlinkSync(sessions, path.join(aliasHome, "sessions"), "junction");
+      vi.stubEnv("CODEX_HOME", aliasHome);
+      expect(resolveConfig({ positionals: [] }).sessionIndex).toBe(custom.sessionIndex);
+
+      vi.stubEnv("ATTEND_CODEX_SESSIONS", defaults.codexSessions);
+      expect(resolveConfig({ positionals: [] })).toMatchObject({
+        codexSessions: defaults.codexSessions,
+        sessionIndex: defaults.sessionIndex,
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("allows overriding Cursor CLI, native projects, and captured sessions", () => {
     process.env.ATTEND_CURSOR_BIN = "/opt/cursor/cursor-agent";
     process.env.ATTEND_CURSOR_PROJECTS = "/tmp/cursor-projects";
@@ -198,6 +230,7 @@ describe("resolveConfig precedence", () => {
   });
 
   it("uses one global data home independently of the directory filters", () => {
+    vi.stubEnv("CODEX_HOME", undefined);
     const root = path.join(os.tmpdir(), "attend-vault-state");
     const c = resolveConfig({ positionals: [root] });
     expect(c.overrides).toBe(path.join(os.homedir(), ".attend", "overrides.json"));

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { SqliteDocument } from "../src/core/state-database.js";
 import { VaultUiStateStore } from "../src/core/ui-state.js";
 
@@ -650,5 +650,44 @@ describe("VaultUiStateStore", () => {
     expect(store.get().commentThreads).toHaveProperty("unread");
     expect(store.get().commentThreads).toHaveProperty("failed");
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("routes comment streams from memory and refreshes the index after shared writes", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "attend-comment-routing-"));
+    try {
+      const file = path.join(dir, "ui-state.json");
+      const db = path.join(dir, "state.db");
+      const server = new VaultUiStateStore(file, "server", db);
+      const other = new VaultUiStateStore(file, "other", db);
+      const thread = {
+        id: "comment",
+        parentSessionId: "parent",
+        anchorKey: "assistant:1",
+        anchorText: "answer",
+        providerSessionId: "side",
+        vendor: "claude",
+        cwd: dir,
+        createdAt: 1,
+        status: "read" as const,
+      };
+      server.patch({ commentThreads: { comment: thread } });
+      const read = vi.spyOn(SqliteDocument.prototype, "read");
+      try {
+        expect(server.getCommentByProviderSession("side")).toMatchObject(thread);
+        expect(server.getCommentByProviderSession("ordinary")).toBeNull();
+        expect(read).not.toHaveBeenCalled();
+      } finally {
+        read.mockRestore();
+      }
+
+      other.patch({ commentThreads: { comment: { ...thread, providerSessionId: "new-side" } } });
+      server.refreshCommentIndex();
+      expect(server.getCommentByProviderSession("side")).toBeNull();
+      expect(server.getCommentByProviderSession("new-side")).toMatchObject({ id: thread.id });
+      expect(server.pruneReadComments(200 * 86_400_000)).toBe(1);
+      expect(server.getCommentByProviderSession("new-side")).toBeNull();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

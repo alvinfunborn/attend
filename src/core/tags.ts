@@ -13,6 +13,10 @@ function normalizeTag(name: string): string {
   return name.trim().replace(/\s+/g, " ");
 }
 
+function isScopeTagKey(key: string): boolean {
+  return key.startsWith("scope:") || key.startsWith("scope-id:");
+}
+
 function normalizeTagFile(value: unknown): TagFile {
   const input = value && typeof value === "object" ? (value as Partial<TagFile>) : {};
   const tags: string[] = [];
@@ -205,6 +209,21 @@ export class TagStore {
     return this.manageMany([name], "unbind");
   }
 
+  /** Count saved bindings, including sessions outside the current console's index. */
+  bindingCounts(names: string[]): Record<string, number> {
+    const counts = new Map(names.map((tag) => [tag, 0]));
+    if (counts.size) {
+      for (const [key, assigned] of Object.entries(this.data.read().sessions)) {
+        if (isScopeTagKey(key)) continue;
+        for (const tag of assigned) {
+          const count = counts.get(tag);
+          if (count !== undefined) counts.set(tag, count + 1);
+        }
+      }
+    }
+    return Object.fromEntries(counts);
+  }
+
   /** Scope catalog entries keep tags discoverable, but are not session bindings. */
   pruneUnbound(names: string[]): string[] {
     const candidates = new Set(names.map(normalizeTag).filter(Boolean));
@@ -212,7 +231,7 @@ export class TagStore {
     return this.data.transact((data) => {
       for (const tag of candidates) if (!data.tags.includes(tag)) candidates.delete(tag);
       for (const [key, assigned] of Object.entries(data.sessions)) {
-        if (key.startsWith("scope:") || key.startsWith("scope-id:")) continue;
+        if (isScopeTagKey(key)) continue;
         for (const tag of assigned) candidates.delete(tag);
       }
       if (!candidates.size) return { result: [], changed: false };
@@ -233,8 +252,7 @@ export class TagStore {
       data.autoBlocked = [...new Set([...data.autoBlocked, ...selected])];
       if (action === "delete") data.tags = data.tags.filter((tag) => !selected.has(tag));
       for (const [key, assigned] of Object.entries(data.sessions)) {
-        if (action === "unbind" && (key.startsWith("scope:") || key.startsWith("scope-id:")))
-          continue;
+        if (action === "unbind" && isScopeTagKey(key)) continue;
         // Keep explicit empty canonical assignments to prevent legacy alias fallback.
         data.sessions[key] = assigned.filter((tag) => !selected.has(tag));
         const meta = data.automation[key];
@@ -278,8 +296,7 @@ export class TagStore {
         if (!data.tags.includes(tag)) data.tags.push(tag);
       }
       for (const key of keys) {
-        if (!key.startsWith("scope:") && !key.startsWith("scope-id:"))
-          this.recordManualEdit(data, key, next);
+        if (!isScopeTagKey(key)) this.recordManualEdit(data, key, next);
         if (next.length) data.sessions[key] = [...next];
         else delete data.sessions[key];
       }

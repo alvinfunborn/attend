@@ -1,5 +1,7 @@
 export interface PublicProviderError {
-  code: `${"claude" | "codex" | "cursor" | "antigravity" | "copilot" | "opencode"}_${"auth_required" | "usage_limit"}`;
+  code:
+    | `${"claude" | "codex" | "cursor" | "antigravity" | "copilot" | "opencode"}_${"auth_required" | "usage_limit"}`
+    | "codex_thread_not_found";
   vendor: "claude" | "codex" | "cursor" | "antigravity" | "copilot" | "opencode";
   message: string;
   command?: string;

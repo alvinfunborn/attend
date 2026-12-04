@@ -2,6 +2,18 @@
 
 All notable changes to Attend are documented in this file.
 
+## 1.3.13 — 2026-12-04
+
+### Fixed
+
+- Keep completed sessions from returning to generating or analyzing when live
+  snapshots, transcript indexes, or replayed events arrive out of order.
+- Improve Codex app-server thread resume and interruption, including missing
+  thread errors and interrupted starts.
+- Discover transcripts under `CODEX_HOME` and keep session indexes separate
+  when Attend instances use different Codex transcript directories.
+- Keep tag binding counts and hidden tags consistent across console views.
+
 ## 1.3.12 — 2026-11-18
 
 ### Added

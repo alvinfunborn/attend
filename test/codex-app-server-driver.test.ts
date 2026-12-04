@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import type { AppServerClientLike } from "../src/chat/codex/app-server/client.js";
+import {
+  type AppServerClientLike,
+  AppServerRpcError,
+} from "../src/chat/codex/app-server/client.js";
 import { CodexAppServerDriver } from "../src/chat/codex/app-server/driver.js";
 import type { AppServerMessage, JsonRpcId } from "../src/chat/codex/app-server/types.js";
 import type { UiEvent } from "../src/chat/events.js";
@@ -13,6 +16,7 @@ class FakeAppServer implements AppServerClientLike {
   nextTurn = "turn-1";
   threadConfig: Record<string, unknown> = {};
   threadTurns: Array<{ id: string; status: string }> = [];
+  turnsListError: Error | null = null;
   rejectInterruptFor: string | null = null;
 
   async start(): Promise<void> {}
@@ -33,6 +37,10 @@ class FakeAppServer implements AppServerClientLike {
       } as T;
     if (method === "thread/goal/get") return { goal: null } as T;
     if (method === "thread/goal/clear") return { cleared: true } as T;
+    if (method === "thread/turns/list") {
+      if (this.turnsListError) throw this.turnsListError;
+      return { data: this.threadTurns.slice(-1) } as T;
+    }
     if (method === "thread/read")
       return { thread: { id: this.nextThread, turns: this.threadTurns } } as T;
     if (
@@ -67,6 +75,7 @@ class FakeAppServer implements AppServerClientLike {
 }
 
 class DeferredTurnAppServer extends FakeAppServer {
+  turnStartError: Error | null = null;
   private releaseTurnStart: (() => void) | null = null;
   private readonly turnStartGate = new Promise<void>((resolve) => {
     this.releaseTurnStart = resolve;
@@ -76,11 +85,25 @@ class DeferredTurnAppServer extends FakeAppServer {
     if (method !== "turn/start") return super.request<T>(method, params);
     this.requests.push({ method, params });
     await this.turnStartGate;
+    if (this.turnStartError) throw this.turnStartError;
     return { turn: { id: this.nextTurn, status: "inProgress" } } as T;
   }
 
   resolveTurnStart(): void {
     this.releaseTurnStart?.();
+  }
+}
+
+class MissingThreadAppServer extends FakeAppServer {
+  threadLoaded = true;
+
+  override async request<T>(method: string, params?: unknown): Promise<T> {
+    if (method === "thread/resume") this.threadLoaded = true;
+    if (method === "turn/start" && !this.threadLoaded) {
+      this.requests.push({ method, params });
+      throw new AppServerRpcError(`thread not found: ${this.nextThread}`, -32600);
+    }
+    return super.request<T>(method, params);
   }
 }
 
@@ -139,6 +162,66 @@ class CapacityOnceAppServer extends FakeAppServer {
 }
 
 describe("CodexAppServerDriver", () => {
+  it("resumes the same unloaded thread and retries only the rejected input once", async () => {
+    const client = new MissingThreadAppServer();
+    const driver = new CodexAppServerDriver(client);
+    const id = await driver.start({ cwd: "/repo", model: "gpt-5.6", speed: "priority" });
+    const events: UiEvent[] = [];
+    driver.subscribe(id, (event) => events.push(event));
+    client.threadLoaded = false;
+
+    expect(driver.send(id, { text: "continue" })).toBe(true);
+    await vi.waitFor(() => expect(client.requests).toHaveLength(4));
+
+    expect(client.requests.map(({ method }) => method)).toEqual([
+      "thread/start",
+      "turn/start",
+      "thread/resume",
+      "turn/start",
+    ]);
+    expect(client.requests[2]?.params).toMatchObject({
+      threadId: id,
+      cwd: "/repo",
+      model: "gpt-5.6",
+      serviceTier: "priority",
+      excludeTurns: true,
+    });
+    expect(client.requests[3]?.params).toEqual(client.requests[1]?.params);
+    expect(events.filter(({ kind }) => kind === "error")).toEqual([]);
+    driver.shutdown();
+  });
+
+  it("releases every live handle on disconnect and preserves subscribers for cold resume", async () => {
+    const client = new DeferredTurnAppServer();
+    const driver = new CodexAppServerDriver(client);
+    const active = await driver.start({ cwd: "/repo" });
+    client.nextThread = "idle-thread";
+    const idle = await driver.start({ cwd: "/repo" });
+    const events: UiEvent[] = [];
+    driver.subscribe(active, (event) => events.push(event));
+    const disconnected = new Error("codex app-server stdout closed");
+    client.turnStartError = disconnected;
+
+    expect(driver.send(active, { text: "original input" })).toBe(true);
+    client.emit({ method: "transport/error", params: { error: disconnected } });
+    client.resolveTurnStart();
+    expect(driver.get(active)).toBeUndefined();
+    expect(driver.get(idle)).toBeUndefined();
+    expect(driver.send(idle, { text: "needs resume" })).toBe(false);
+
+    client.nextThread = active;
+    await driver.start({ cwd: "/repo", resume: active });
+    expect(client.requests.map(({ method }) => method)).toEqual([
+      "thread/start",
+      "thread/start",
+      "turn/start",
+      "thread/resume",
+    ]);
+    expect(events.filter(({ kind }) => kind === "error")).toHaveLength(1);
+    expect(events).toContainEqual({ kind: "session", sessionId: active });
+    driver.shutdown();
+  });
+
   it("restores the provider-returned configuration when resuming cold", async () => {
     const client = new FakeAppServer();
     client.threadConfig = {
@@ -386,10 +469,15 @@ MEMORY.md:20-24|note=[Used prior routing context]
       method: "turn/steer",
       params: { threadId: id, expectedTurnId: "goal-turn" },
     });
-    expect(client.requests.some((request) => request.method === "thread/read")).toBe(false);
+    expect(client.requests.map((request) => request.method)).toEqual([
+      "thread/start",
+      "thread/goal/set",
+      "turn/start",
+      "turn/steer",
+    ]);
   });
 
-  it("repairs a stale turn id from thread/read instead of refusing every guide", async () => {
+  it("repairs a stale turn id using a metadata-only turn query", async () => {
     const client = new StaleTurnAppServer();
     client.nextTurn = "turn-stale";
     client.threadTurns = [{ id: "turn-live", status: "inProgress" }];
@@ -399,7 +487,7 @@ MEMORY.md:20-24|note=[Used prior routing context]
     expect(await driver.steer(id, { text: "guide" })).toBe(true);
     expect(client.requests.map((request) => request.method).slice(-3)).toEqual([
       "turn/steer",
-      "thread/read",
+      "thread/turns/list",
       "turn/steer",
     ]);
     expect(client.requests.at(-1)).toMatchObject({
@@ -427,7 +515,7 @@ MEMORY.md:20-24|note=[Used prior routing context]
     expect(await driver.interrupt(id)).toBe(true);
     expect(client.requests.map((request) => request.method).slice(-3)).toEqual([
       "turn/interrupt",
-      "thread/read",
+      "thread/turns/list",
       "turn/interrupt",
     ]);
     expect(client.requests.at(-1)).toEqual({
@@ -497,11 +585,26 @@ MEMORY.md:20-24|note=[Used prior routing context]
     const events: UiEvent[] = [];
     driver.subscribe(id, (event) => events.push(event));
     const questions = [{ title: "Company location?", options: ["Hong Kong", "US"] }];
-    client.emit({ method: "item/completed", params: {
-      threadId: id, turnId: "turn-1",
-      item: { id: "q-async", type: "agentMessage", delivery: "async", questions, text: "Company location?\n- Hong Kong\n- US" },
-    } });
-    expect(events).toContainEqual({ kind: "tool_use", id: "q-async", name: "request_user_input_async", input: { questions } });
+    client.emit({
+      method: "item/completed",
+      params: {
+        threadId: id,
+        turnId: "turn-1",
+        item: {
+          id: "q-async",
+          type: "agentMessage",
+          delivery: "async",
+          questions,
+          text: "Company location?\n- Hong Kong\n- US",
+        },
+      },
+    });
+    expect(events).toContainEqual({
+      kind: "tool_use",
+      id: "q-async",
+      name: "request_user_input_async",
+      input: { questions },
+    });
     expect(events.some((event) => event.kind === "assistant_text")).toBe(false);
     expect(driver.canSteer(id)).toBe(true);
     expect(await driver.steer(id, { text: "US" })).toBe(true);
@@ -661,8 +764,13 @@ MEMORY.md:20-24|note=[Used prior routing context]
     expect(await driver.interrupt("detached-thread")).toBe(true);
     expect(client.requests).toEqual([
       {
-        method: "thread/read",
-        params: { threadId: "detached-thread", includeTurns: true },
+        method: "thread/turns/list",
+        params: {
+          threadId: "detached-thread",
+          limit: 1,
+          sortDirection: "desc",
+          itemsView: "notLoaded",
+        },
       },
       {
         method: "turn/interrupt",
@@ -670,6 +778,42 @@ MEMORY.md:20-24|note=[Used prior routing context]
       },
     ]);
   });
+
+  it.each([
+    new AppServerRpcError("Method not found", -32601),
+    new AppServerRpcError("list_turns is not supported yet", -32601),
+    new AppServerRpcError("Invalid request: unknown variant `thread/turns/list`", -32600),
+  ])("uses legacy history when turn pagination is unsupported ($message)", async (error) => {
+    const client = new FakeAppServer();
+    client.turnsListError = error;
+    client.threadTurns = [{ id: "turn-legacy", status: "inProgress" }];
+    const driver = new CodexAppServerDriver(client);
+
+    expect(await driver.interrupt("detached-thread")).toBe(true);
+    expect(client.requests.slice(1)).toEqual([
+      {
+        method: "thread/read",
+        params: { threadId: "detached-thread", includeTurns: true },
+      },
+      {
+        method: "turn/interrupt",
+        params: { threadId: "detached-thread", turnId: "turn-legacy" },
+      },
+    ]);
+  });
+
+  it.each([null, new AppServerRpcError("thread not found", -32600)])(
+    "avoids full history when the latest turn is finished or its query failed (%s)",
+    async (error) => {
+      const client = new FakeAppServer();
+      client.turnsListError = error;
+      client.threadTurns = [{ id: "turn-complete", status: "completed" }];
+      const driver = new CodexAppServerDriver(client);
+
+      expect(await driver.interrupt("detached-thread")).toBe(false);
+      expect(client.requests.map((request) => request.method)).toEqual(["thread/turns/list"]);
+    },
+  );
 
   it("interrupts an externally scanned turn directly instead of re-reading its status", async () => {
     const client = new FakeAppServer();
@@ -699,8 +843,13 @@ MEMORY.md:20-24|note=[Used prior routing context]
         params: { threadId: "detached-thread", turnId: "turn-stale" },
       },
       {
-        method: "thread/read",
-        params: { threadId: "detached-thread", includeTurns: true },
+        method: "thread/turns/list",
+        params: {
+          threadId: "detached-thread",
+          limit: 1,
+          sortDirection: "desc",
+          itemsView: "notLoaded",
+        },
       },
       {
         method: "turn/interrupt",
@@ -999,7 +1148,7 @@ MEMORY.md:20-24|note=[Used prior routing context]
     });
     expect(forkClient.requests[0]).toMatchObject({
       method: "thread/fork",
-      params: { threadId: "parent" },
+      params: { threadId: "parent", excludeTurns: true },
     });
     expect(forkClient.requests[1]?.method).toBe("turn/start");
     expect(forkClient.requests).not.toContainEqual({

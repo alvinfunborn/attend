@@ -52,18 +52,54 @@ describe("Codex app-server bounded JSONL transport", () => {
     const { child, client } = setup();
     await client.start();
     const messages: unknown[] = [];
-    client.onMessage((message) => messages.push(message));
+    const received = new Promise<void>((resolve) => {
+      client.onMessage((message) => {
+        messages.push(message);
+        if (message.method === "two") resolve();
+      });
+    });
     const wire = Buffer.from('{"method":"notice","params":{"text":"你好"}}\r\n');
     const split = wire.indexOf(Buffer.from("你")) + 1;
     child.stdout.write(wire.subarray(0, split));
     expect(messages).toEqual([]);
     child.stdout.write(wire.subarray(split));
     child.stdout.write('\n{"method":"one"}\n{"method":"two"}\n');
+    await received;
     expect(messages).toEqual([
       { method: "notice", params: { text: "你好" } },
       { method: "one" },
       { method: "two" },
     ]);
+  });
+
+  it("yields during a burst and delivers every frame in order before EOF", async () => {
+    const { child, client } = setup();
+    await client.start();
+    const seen: number[] = [];
+    let countAtYield: number | undefined;
+    const end = new Promise<void>((resolve) => {
+      client.onMessage((message) => {
+        if (message.method === "transport/error") {
+          resolve();
+          return;
+        }
+        seen.push((message.params as { sequence: number }).sequence);
+        if (seen.length === 1)
+          setImmediate(() => {
+            countAtYield = seen.length;
+          });
+      });
+    });
+    const expected = Array.from({ length: 256 }, (_, sequence) => sequence);
+    const lines = expected.map((sequence) =>
+      JSON.stringify({ method: "delta", params: { sequence } }),
+    );
+    child.stdout.end(lines.join("\n"));
+    child.emit("exit", 0, null);
+    await end;
+    expect(countAtYield).toBeGreaterThan(0);
+    expect(countAtYield).toBeLessThan(expected.length);
+    expect(seen).toEqual(expected);
   });
 
   it.each([false, true])(
@@ -87,6 +123,52 @@ describe("Codex app-server bounded JSONL transport", () => {
     },
   );
 
+  it.each([false, true])(
+    "drains an oversized reply and handles the following frames (terminated: %s)",
+    async (terminated) => {
+      const { child, client } = setup();
+      await client.start();
+      const methods: Array<string | undefined> = [];
+      client.onMessage((message) => methods.push(message.method));
+      const history = client.request("thread/read");
+      const goal = client.request("thread/goal/get");
+      const rejected = expect(history).rejects.toThrow("thread/read, request 2");
+      await Promise.resolve();
+
+      const tail = '"}\n{"method":"turn/started"}\n{"id":3,"result":{"goal":null}}\n';
+      child.stdout.write('{"id":2,');
+      child.stdout.write(
+        `"result":"${"x".repeat(MAX_APP_SERVER_MESSAGE_BYTES)}${terminated ? tail : ""}`,
+      );
+      await rejected;
+      if (!terminated) {
+        child.stdout.write("still inside the oversized response");
+        child.stdout.write(tail);
+      }
+
+      await expect(goal).resolves.toEqual({ goal: null });
+      expect(methods).toEqual(["turn/started"]);
+      expect(child.kill).not.toHaveBeenCalled();
+    },
+  );
+
+  it("closes the connection when an oversized reply never ends", async () => {
+    vi.useFakeTimers();
+    const { child, client } = setup();
+    await client.start();
+    const history = client.request("thread/read", {}, { timeoutMs: 1_000 });
+    const other = client.request("thread/goal/get");
+    const timedOut = expect(history).rejects.toThrow("thread/read timed out");
+    const disconnected = expect(other).rejects.toThrow("response did not end");
+    await vi.advanceTimersByTimeAsync(1_000);
+    await timedOut;
+    child.stdout.write(`{"id":2,"result":"${"x".repeat(MAX_APP_SERVER_MESSAGE_BYTES)}`);
+    expect(child.kill).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(30_000);
+    await disconnected;
+    expect(child.kill).toHaveBeenCalledOnce();
+  });
+
   it("bounds fragmented output after a resume timeout and permits a fresh connection", async () => {
     vi.useFakeTimers();
     const { child, client } = setup();
@@ -95,11 +177,18 @@ describe("Codex app-server bounded JSONL transport", () => {
     const timedOut = expect(stalled).rejects.toThrow("thread/resume timed out after 60000ms");
     await vi.advanceTimersByTimeAsync(60_000);
     await timedOut;
+    vi.useRealTimers();
+    const disconnected = new Promise<void>((resolve) => {
+      client.onMessage((message) => {
+        if (message.method === "transport/error") resolve();
+      });
+    });
     // There need not be a pending RPC when runaway output arrives.
     const chunk = "x".repeat(1024 * 1024);
     for (let i = 0; i < 32; i++) child.stdout.write(chunk);
     expect(child.kill).not.toHaveBeenCalled();
     child.stdout.write("x");
+    await disconnected;
     expect(child.kill).toHaveBeenCalledTimes(1);
 
     const fresh = transport();

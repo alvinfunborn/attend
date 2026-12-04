@@ -17,7 +17,7 @@ import { type DriverRun, DriverRuntime } from "../../runtime.js";
 import { classifyCodexError } from "../errors.js";
 import { prepareCodexInput, validateCodexAttachments } from "../input.js";
 import { asyncQuestionTool } from "../questions.js";
-import { type AppServerClientLike, CodexAppServerClient } from "./client.js";
+import { type AppServerClientLike, AppServerRpcError, CodexAppServerClient } from "./client.js";
 import type {
   AppServerItem,
   AppServerMessage,
@@ -74,6 +74,10 @@ interface ThreadReadResponse {
   thread: AppServerThread & { turns?: AppServerTurn[] };
 }
 
+interface ThreadTurnsListResponse {
+  data: AppServerTurn[];
+}
+
 interface GoalResponse {
   goal: SessionGoal | null;
 }
@@ -101,6 +105,16 @@ function isCapacityError(error: unknown): boolean {
     normalized.includes("modelisatcapacity") ||
     normalized.includes("modelcapacityerror")
   );
+}
+
+function threadOptions({ cwd, model, speed }: Pick<StartOpts, "cwd" | "model" | "speed">) {
+  return {
+    cwd,
+    model,
+    ...(speed ? { serviceTier: speed } : {}),
+    approvalPolicy: INTERACTIVE_APPROVAL_POLICY,
+    sandbox: INTERACTIVE_SANDBOX,
+  };
 }
 
 /** Persistent Codex adapter backed by the bidirectional app-server protocol. */
@@ -199,31 +213,17 @@ export class CodexAppServerDriver implements ChatDriver {
 
   private async startOnce(opts: StartOpts): Promise<string> {
     const resumeKey = opts.resume && !opts.forkSession ? opts.resume : null;
-    await this.client.start();
-    const common = {
-      cwd: opts.cwd,
-      model: opts.model,
-      ...(opts.speed ? { serviceTier: opts.speed } : {}),
-      approvalPolicy: INTERACTIVE_APPROVAL_POLICY,
-      sandbox: INTERACTIVE_SANDBOX,
-    };
     let response: ThreadResponse;
     if (opts.forkSession && opts.resume) {
       response = await this.client.request<ThreadResponse>("thread/fork", {
         threadId: opts.resume,
-        ...common,
+        ...threadOptions(opts),
+        excludeTurns: true,
       });
     } else if (opts.resume) {
-      // Display history comes from Attend's history worker. Hydrating every
-      // provider turn here only delays sending, and a missing RPC response must
-      // not pin starts[sessionId] forever (including every subsequent retry).
-      response = await this.client.request<ThreadResponse>(
-        "thread/resume",
-        { threadId: opts.resume, ...common, excludeTurns: true },
-        { timeoutMs: RESUME_REQUEST_TIMEOUT_MS },
-      );
+      response = await this.resumeThread(opts.resume, opts);
     } else {
-      response = await this.client.request<ThreadResponse>("thread/start", common);
+      response = await this.client.request<ThreadResponse>("thread/start", threadOptions(opts));
     }
     const sessionId = response.thread.id;
     const model = opts.model ?? response.model ?? undefined;
@@ -274,6 +274,15 @@ export class CodexAppServerDriver implements ChatDriver {
       this.scheduleIdle(run);
     }
     return sessionId;
+  }
+
+  private resumeThread(threadId: string, options: Pick<StartOpts, "cwd" | "model" | "speed">) {
+    // Attend's history worker supplies the transcript. Resume only the live thread.
+    return this.client.request<ThreadResponse>(
+      "thread/resume",
+      { threadId, ...threadOptions(options), excludeTurns: true },
+      { timeoutMs: RESUME_REQUEST_TIMEOUT_MS },
+    );
   }
 
   send(sessionId: string, turn: UserTurn): boolean {
@@ -377,6 +386,26 @@ export class CodexAppServerDriver implements ChatDriver {
   /** The turn the provider is actually running, whatever this run believes. */
   private async resolveActiveTurnId(sessionId: string): Promise<string | null> {
     try {
+      // Only the newest turn can be active. Its items can include large tool outputs.
+      const response = await this.client.request<ThreadTurnsListResponse>(
+        "thread/turns/list",
+        { threadId: sessionId, limit: 1, sortDirection: "desc", itemsView: "notLoaded" },
+        { timeoutMs: INTERRUPT_REQUEST_TIMEOUT_MS },
+      );
+      const latest = response.data[0];
+      return latest?.status === "inProgress" ? latest.id : null;
+    } catch (error) {
+      // Older CLIs lack the method, and some thread stores lack pagination.
+      const unsupported =
+        error instanceof AppServerRpcError &&
+        (error.code === -32601 ||
+          (error.code === -32600 && error.message.includes("unknown variant `thread/turns/list`")));
+      if (!unsupported) {
+        debugLog("codex", `thread/turns/list failed for ${sessionId}`, error);
+        return null;
+      }
+    }
+    try {
       const response = await this.client.request<ThreadReadResponse>(
         "thread/read",
         { threadId: sessionId, includeTurns: true },
@@ -464,7 +493,9 @@ export class CodexAppServerDriver implements ChatDriver {
     turn: UserTurn,
     capacityContinuation = false,
   ): Promise<void> {
-    if (run.sessionId) this.idle.cancel(run.sessionId);
+    const threadId = run.sessionId;
+    if (!threadId) throw new Error("Codex thread has no session ID");
+    this.idle.cancel(threadId);
     if (!capacityContinuation) {
       this.clearCapacityRetryTimer(run);
       run.capacityRetryAttempt = 0;
@@ -485,9 +516,9 @@ export class CodexAppServerDriver implements ChatDriver {
       markTurnReady = resolve;
     });
     run.turnReady = turnReady;
-    try {
-      const response = await this.client.request<TurnResponse>("turn/start", {
-        threadId: run.sessionId,
+    const submit = () =>
+      this.client.request<TurnResponse>("turn/start", {
+        threadId,
         input: prepared.input,
         cwd: run.cwd,
         model: run.model,
@@ -495,6 +526,23 @@ export class CodexAppServerDriver implements ChatDriver {
         ...(run.speed ? { serviceTier: run.speed } : {}),
         approvalPolicy: INTERACTIVE_APPROVAL_POLICY,
         sandboxPolicy: INTERACTIVE_SANDBOX_POLICY,
+      });
+    try {
+      const response = await submit().catch(async (error: unknown) => {
+        // Codex rejects an unloaded thread before accepting input. Reattach
+        // once and keep the exact prepared message, including its attachments.
+        if (
+          !(error instanceof AppServerRpcError) ||
+          error.code !== -32600 ||
+          error.message !== `thread not found: ${threadId}` ||
+          run.turnId ||
+          this.runtime.get(threadId) !== run
+        ) {
+          throw error;
+        }
+        await this.resumeThread(threadId, run);
+        if (this.runtime.get(threadId) !== run) throw error;
+        return submit();
       });
       // `turn/started` is authoritative; the `turn/start` response is not.
       // `thread/goal/set` immediately starts a goal turn of its own, so our
@@ -528,7 +576,12 @@ export class CodexAppServerDriver implements ChatDriver {
     if (message.method === "transport/error") {
       const error = record(message.params).error;
       for (const run of this.runtime.values()) {
-        if (run.turnActive) this.failTurn(run, error);
+        const threadId = run.sessionId;
+        if (!threadId) continue;
+        if (run.turnActive || run.interactions.size > 0) this.failTurn(run, error);
+        this.idle.cancel(threadId);
+        // The next connection has no live threads. Park subscribers for resume.
+        this.runtime.release(threadId, run);
       }
       return;
     }
@@ -1072,6 +1125,8 @@ export class CodexAppServerDriver implements ChatDriver {
   }
 
   private failTurn(run: CodexRun, error: unknown): void {
+    // A transport failure also rejects outstanding requests for the released run.
+    if (!run.sessionId || this.runtime.get(run.sessionId) !== run) return;
     this.clearCapacityRetryTimer(run);
     run.capacityRetryAttempt = 0;
     run.pendingCapacityError = null;

@@ -239,9 +239,12 @@ function appendCodexLine(state: CodexSessionState, line: string): void {
       if (usage) session.tokenUsage = usage;
     }
     if (item.type === "task_started") {
+      // Codex's payload truncates to seconds. Keep the event's precision in
+      // that second so a fast next turn is distinguishable from the old one.
+      const sameSecond = ts !== null && Math.floor(ts / 1000) === item.started_at;
       state.activeTurn = {
         turnId: item.turn_id ?? null,
-        startedAt: secondsToMs(item.started_at) ?? ts,
+        startedAt: sameSecond ? ts : (secondsToMs(item.started_at) ?? ts),
       };
     } else if (isFinalAnswer(item)) {
       state.activeTurn = null;

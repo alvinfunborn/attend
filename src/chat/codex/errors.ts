@@ -2,6 +2,15 @@ import { type PublicProviderError, errorText } from "../provider-errors.js";
 
 export function classifyCodexError(error: unknown): PublicProviderError | null {
   const detail = errorText(error).trim();
+  if (/^(?:no rollout found for thread id |thread not found: )[\da-f-]{36}$/i.test(detail)) {
+    return {
+      code: "codex_thread_not_found",
+      vendor: "codex",
+      message:
+        "This Codex session is unavailable in this Attend instance. Open it in the instance that uses its original Codex home.",
+      retryable: false,
+    };
+  }
   const info =
     error && typeof error === "object"
       ? String((error as { codexErrorInfo?: unknown }).codexErrorInfo ?? "")

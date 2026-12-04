@@ -12233,6 +12233,7 @@ describe("console browser behavior", () => {
         revision: 2,
         sessions,
         tags: [...initial.tags, "daemon"],
+        tagBindingCounts: { daemon: 3, middle: 1 },
         hiddenTags: ["middle", "daemon"],
       });
       const daemonFilter = page.locator('#tagFilters .gtag[data-tag-value="daemon"]');
@@ -12242,6 +12243,21 @@ describe("console browser behavior", () => {
       await expect.poll(() => divider.textContent()).toContain("hidden 2");
       await divider.click();
       expect(await daemonFilter.getAttribute("class")).toContain("tag-hidden");
+      expect(await daemonFilter.locator(".gtagcount").textContent()).toBe("3");
+      await sendIndex({
+        baseRevision: 2,
+        revision: 2,
+        upserts: [],
+        removedSessionKeys: [],
+        tagBindingCounts: { daemon: 2, middle: 1 },
+      });
+      await expect.poll(() => daemonFilter.locator(".gtagcount").textContent()).toBe("2");
+      await page.locator("#tagManagerOpen").click();
+      await page.getByRole("button", { name: "2 binds · 1", exact: true }).click();
+      expect(await page.locator("#tagManager .tagmanager-name").allTextContents()).toEqual([
+        "daemon",
+      ]);
+      await page.keyboard.press("Escape");
       await divider.click();
       // Visibility-only deltas must repaint filters even with no session changes.
       await sendIndex({
@@ -13120,7 +13136,7 @@ describe("console browser behavior", () => {
     await expect.poll(() => page.locator(":focus").getAttribute("id")).toBe("tagActionDelete");
     expect(await page.locator("#tagActionTitle").textContent()).toBe("Manage tag “work”");
     expect(await page.locator("#tagActionVisibility").count()).toBe(0);
-    expect(await page.locator("#tagActionClear").textContent()).toBe("Remove from 1 chat");
+    expect(await page.locator("#tagActionClear").textContent()).toBe("Remove 1 binding");
     expect(await page.locator("#tagActionClear").getAttribute("data-tooltip")).toBe(
       "Keep this tag, but remove it from all chats currently using it.",
     );
@@ -13430,6 +13446,99 @@ describe("console browser behavior", () => {
     await expect.poll(() => first.locator(".it-status").getAttribute("class")).toContain("unread");
     expect(pageErrors).toEqual([]);
     await page.close();
+  });
+
+  it("keeps a completed turn idle through stale live and index snapshots and terminal replay", async () => {
+    const page = await browser.newPage();
+    try {
+      await page.addInitScript(() => {
+        class StubEventSource {
+          onmessage: ((event: { data: string }) => void) | null = null;
+          constructor() {
+            Object.assign(globalThis, { attendTestEventSource: this });
+          }
+          close() {}
+        }
+        Object.defineProperty(globalThis, "EventSource", { value: StubEventSource });
+      });
+      await page.route("**/*", async (route) => {
+        const { pathname } = new URL(route.request().url());
+        if (pathname === "/") {
+          await route.fulfill({ contentType: "text/html", body: renderConsole(raceView) });
+        } else {
+          await route.fulfill({ json: pathname === "/chat/messages" ? [] : {} });
+        }
+      });
+      await page.goto("http://attend.test/", { waitUntil: "domcontentloaded" });
+      await page.locator('#list .item[data-session-id="s1"]').click();
+
+      const push = (message: object) =>
+        page.evaluate(async (message) => {
+          const browser = globalThis as unknown as {
+            attendTestEventSource: { onmessage(event: { data: string }): void };
+            requestAnimationFrame(callback: () => void): number;
+          };
+          browser.attendTestEventSource.onmessage({ data: JSON.stringify(message) });
+          await new Promise<void>((resolve) => {
+            browser.requestAnimationFrame(() => browser.requestAnimationFrame(resolve));
+          });
+        }, message);
+      const startedAt = Date.now() - 5_000;
+      const emittedAt = startedAt + 4_000;
+      const staleLive = { active: ["s1"], startedAt: { s1: startedAt }, queues: {} };
+      const idleLive = { active: [], startedAt: {}, queues: {} };
+      const result = {
+        kind: "session_event",
+        sessionId: "s1",
+        emittedAt,
+        event: { kind: "result", ok: true },
+      };
+      const header = page.locator("#h-sig");
+      const send = page.locator("#send");
+      const expectFinished = async () => {
+        const signals = await header.textContent();
+        expect(signals).toContain("done");
+        expect(signals).not.toMatch(/generating|analyzing/);
+        expect(await send.textContent()).toBe("send");
+      };
+
+      await push(staleLive);
+      await expect.poll(() => header.textContent()).toContain("generating");
+      await push(result);
+      await expect.poll(() => header.textContent()).toContain("analyzing");
+      await push({
+        kind: "analysis",
+        sessionId: "s1",
+        analysis: { brief: "Finished", state: "done", priority: 3, etaMin: 0, reason: "" },
+      });
+      await expectFinished();
+      await push(staleLive);
+      await expectFinished();
+      await push(idleLive);
+      await push({
+        kind: "session_index",
+        epoch: "race-test",
+        revision: 1,
+        sessions: raceView.sessions.map((session) =>
+          session.sessionId === "s1"
+            ? { ...session, generating: true, generatingStartedAt: startedAt, state: null }
+            : session,
+        ),
+      });
+      await expectFinished();
+      await push(result);
+      await expectFinished();
+
+      const nextStartedAt = emittedAt + 100;
+      await push({ ...staleLive, startedAt: { s1: nextStartedAt } });
+      await expect.poll(() => header.textContent()).toContain("generating");
+      await push(staleLive);
+      await push(result);
+      expect(await header.textContent()).toContain("generating");
+      expect(await send.getAttribute("class")).toContain("stopping");
+    } finally {
+      await page.close();
+    }
   });
 
   it("keeps recent order stable when opening generating tabs persists their status", async () => {

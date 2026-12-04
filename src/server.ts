@@ -634,7 +634,7 @@ function scopeTagList(
   const catalog = tags.list();
   // No binding can contribute a visible tag when the catalog is empty. Avoid
   // thousands of synchronous state-store reads during a large projection.
-  if (!catalog.length) return [];
+  if (!catalog.length || !opts.scopeRoots?.length) return catalog;
   const wanted = new Set<string>();
   for (const tag of tags.tagsFor(scopeTagReadKeys(opts.scopeRoots ?? [], opts.scopeId ?? "")))
     wanted.add(tag);
@@ -1341,7 +1341,7 @@ function toSessionViews(
   tags: TagStore,
   engagement: EngagementStore,
   sessionStatus: SessionStatusAccess,
-  stoppedExternalActiveAt: Map<string, number>,
+  finishedTurnAtBySession: Map<string, number>,
   sessionTitles?: Record<string, unknown>,
   forkParents?: Record<string, unknown>,
   sessionRunConfigs?: Record<string, UiSessionRunConfig>,
@@ -1379,7 +1379,7 @@ function toSessionViews(
         ? sessionRunConfigs?.[sessionRunConfigKey(s.vendor, s.sessionId)]
         : undefined;
       const runConfig = mergeSessionRunConfig(s.runConfig, savedRunConfig);
-      const externalGenerating = isExternallyActive(s, now, stoppedExternalActiveAt);
+      const externalGenerating = isExternallyActive(s, now, finishedTurnAtBySession);
       const pattern = ov?.pattern ?? heuristic.pattern;
       if (pattern === "avoidance" && s.sessionId && a && a.avoidancePrompt === undefined) {
         const uiContext = uiContextFor?.(s.sessionId) ?? "";
@@ -1448,7 +1448,7 @@ async function toSessionViewsCooperatively(
   tags: TagStore,
   engagement: EngagementStore,
   sessionStatus: SessionStatusAccess,
-  stoppedExternalActiveAt: Map<string, number>,
+  finishedTurnAtBySession: Map<string, number>,
   sessionTitles?: Record<string, unknown>,
   forkParents?: Record<string, unknown>,
   sessionRunConfigs?: Record<string, UiSessionRunConfig>,
@@ -1469,7 +1469,7 @@ async function toSessionViewsCooperatively(
         tags,
         engagement,
         sessionStatus,
-        stoppedExternalActiveAt,
+        finishedTurnAtBySession,
         sessionTitles,
         forkParents,
         sessionRunConfigs,
@@ -1487,18 +1487,12 @@ async function toSessionViewsCooperatively(
 function isExternallyActive(
   s: RawSession,
   now: number,
-  stoppedExternalActiveAt?: Map<string, number>,
+  finishedTurnAtBySession?: Map<string, number>,
 ): boolean {
   if (!s.active) return false;
   const last = s.lastTs ?? s.activeStartedAt ?? 0;
-  if (s.sessionId && stoppedExternalActiveAt) {
-    const stoppedAt = stoppedExternalActiveAt.get(s.sessionId);
-    if (stoppedAt !== undefined) {
-      const activeStartedAt = s.activeStartedAt ?? last;
-      if (activeStartedAt <= stoppedAt) return false;
-      stoppedExternalActiveAt.delete(s.sessionId);
-    }
-  }
+  const finishedAt = s.sessionId ? finishedTurnAtBySession?.get(s.sessionId) : undefined;
+  if (finishedAt !== undefined && (s.activeStartedAt ?? 0) <= finishedAt) return false;
   return last > 0 && now - last <= EXTERNAL_ACTIVE_STALE_MS;
 }
 
@@ -1516,10 +1510,10 @@ function mergeActiveStates(...groups: ActiveSessionState[][]): ActiveSessionStat
 function externalActiveStates(
   sessions: RawSession[],
   now: number,
-  stoppedExternalActiveAt: Map<string, number>,
+  finishedTurnAtBySession: Map<string, number>,
 ): ActiveSessionState[] {
   return sessions.flatMap((s) =>
-    s.sessionId && isExternallyActive(s, now, stoppedExternalActiveAt)
+    s.sessionId && isExternallyActive(s, now, finishedTurnAtBySession)
       ? [{ sessionId: s.sessionId, startedAt: s.activeStartedAt ?? s.lastTs ?? now }]
       : [],
   );
@@ -1764,14 +1758,33 @@ export function createApp(config: AttendConfig, suppliedDeps?: AppDeps): Hono {
     });
   };
   const pendingCommentIds = new Map<string, { parentSessionId: string; vendor: string }>();
-  const commentThreads = (): Record<string, CommentThreadState> =>
-    uiState.get().commentThreads ?? {};
+  const commentThreads = () => uiState.getCommentThreads();
+  let nextCommentIndexRefresh = 0;
+  let commentIndexRefresh: ReturnType<typeof setImmediate> | undefined;
+  let backgroundClosed = false;
+  const refreshCommentRouting = (): void => {
+    nextCommentIndexRefresh = Date.now() + 100;
+    uiState.refreshCommentIndex();
+  };
   // Assigned after the unified live bus is constructed. Thread mutations happen
   // earlier in this closure, so keep the persistence helper transport-agnostic.
   let notifyCommentIndex: (() => void) | null = null;
-  const commentByProviderId = (sessionId: string): CommentThreadState | null =>
-    Object.values(commentThreads()).find((thread) => thread.providerSessionId === sessionId) ??
-    null;
+  const commentByProviderId = (sessionId: string, refresh = false) => {
+    if (refresh) refreshCommentRouting();
+    else if (!backgroundClosed && !commentIndexRefresh && Date.now() >= nextCommentIndexRefresh) {
+      // Pick up writes from other Attend instances between batches, off the
+      // provider's synchronous message dispatch path.
+      commentIndexRefresh = setImmediate(() => {
+        commentIndexRefresh = undefined;
+        try {
+          refreshCommentRouting();
+        } catch {
+          // Keep the last usable index until the next refresh.
+        }
+      });
+    }
+    return uiState.getCommentByProviderSession(sessionId);
+  };
   const saveCommentThread = (thread: CommentThreadState): void => {
     uiState.patch({ commentThreads: { [thread.id]: thread } });
     notifyCommentIndex?.();
@@ -1810,6 +1823,7 @@ export function createApp(config: AttendConfig, suppliedDeps?: AppDeps): Hono {
   } catch {
     // Maintenance is opportunistic and must never prevent Attend from starting.
   }
+  refreshCommentRouting();
   const attributedWorkEvents = (since?: number) => {
     const parentByCommentSession = new Map(
       Object.values(commentThreads()).map((thread) => [
@@ -1840,16 +1854,13 @@ export function createApp(config: AttendConfig, suppliedDeps?: AppDeps): Hono {
   };
   const visibleSchedules = (): ScheduledItem[] =>
     schedules.list({ includeRecentlyDispatched: true }).filter(scheduleInScope).map(publicSchedule);
-  // A provider transcript can be left without a terminal event when Attend
-  // interrupts its owner process (notably during restart). Persisted live
-  // turn_finished events let a fresh Attend process distinguish that dead turn
-  // from a genuinely external CLI turn. isExternallyActive clears the marker
-  // as soon as the transcript contains a newer turn start.
-  const stoppedExternalActiveAt = new Map<string, number>();
+  // The transcript index can lag behind a live completion or a manual stop.
+  // Keep the cutoff across new starts because an older scan can still arrive.
+  const finishedTurnAtBySession = new Map<string, number>();
   for (const event of workEvents.list()) {
     if (event.kind !== "turn_finished" || event.source !== "live") continue;
-    const previous = stoppedExternalActiveAt.get(event.sessionId) ?? 0;
-    if (event.at > previous) stoppedExternalActiveAt.set(event.sessionId, event.at);
+    const previous = finishedTurnAtBySession.get(event.sessionId) ?? 0;
+    if (event.at > previous) finishedTurnAtBySession.set(event.sessionId, event.at);
   }
   const backgroundSessionIndex =
     deps.sessionIndex ?? new WorkerSessionIndex(config, transcriptIndex);
@@ -2535,6 +2546,10 @@ export function createApp(config: AttendConfig, suppliedDeps?: AppDeps): Hono {
     sessions: SessionView[],
   ): ConsoleView => {
     const { all, vaultState, dirs, throughput } = prepared;
+    const catalog = scopeTagList(all, tags, orchestrator, {
+      scopeRoots: config.scopeRoots,
+      scopeId: config.scopeId,
+    });
     return {
       sessions,
       analyzerSettings: analyzerSettings.get(),
@@ -2563,10 +2578,8 @@ export function createApp(config: AttendConfig, suppliedDeps?: AppDeps): Hono {
         opencode: processModelWarnings.opencode,
       },
       modelDefaults,
-      tags: scopeTagList(all, tags, orchestrator, {
-        scopeRoots: config.scopeRoots,
-        scopeId: config.scopeId,
-      }),
+      tags: catalog,
+      tagBindingCounts: tags.bindingCounts(catalog),
       vaultState,
       e2ee: { enabled: e2ee.enabled },
       sessionsPending: sessionsPending(),
@@ -2587,7 +2600,7 @@ export function createApp(config: AttendConfig, suppliedDeps?: AppDeps): Hono {
         tags,
         engagement,
         sessionStatus,
-        stoppedExternalActiveAt,
+        finishedTurnAtBySession,
         prepared.vaultState.sessionTitles,
         prepared.vaultState.forkParents,
         prepared.vaultState.sessionRunConfigs,
@@ -2607,7 +2620,7 @@ export function createApp(config: AttendConfig, suppliedDeps?: AppDeps): Hono {
       tags,
       engagement,
       sessionStatus,
-      stoppedExternalActiveAt,
+      finishedTurnAtBySession,
       prepared.vaultState.sessionTitles,
       prepared.vaultState.forkParents,
       prepared.vaultState.sessionRunConfigs,
@@ -2687,16 +2700,6 @@ export function createApp(config: AttendConfig, suppliedDeps?: AppDeps): Hono {
       sessionIndexRevision: sessionsRevision,
     };
   };
-  const visibleTags = (opts: { extraTags?: string[]; extraSessionIds?: string[] } = {}) => {
-    if (pruneHiddenTags().length) scheduleSessionProjection();
-    if (config.scopeRoots.length === 0) return tags.list();
-    const sessions = visibleSessions();
-    return scopeTagList(sessions, tags, orchestrator, {
-      ...opts,
-      scopeRoots: config.scopeRoots,
-      scopeId: config.scopeId,
-    });
-  };
   const throughputSnapshot = () => {
     const now = Date.now();
     const activity = trailingPromptActivity(attributedWorkEvents(now - 60 * 60_000), now, 1);
@@ -2733,7 +2736,7 @@ export function createApp(config: AttendConfig, suppliedDeps?: AppDeps): Hono {
     );
     const states = mergeActiveStates(
       ...driverActiveStates(),
-      externalActiveStates(sessions, now, stoppedExternalActiveAt),
+      externalActiveStates(sessions, now, finishedTurnAtBySession),
     ).filter((state) => !hiddenComments.has(state.sessionId));
     for (const state of states) clearTurnScopedOverrides(state.sessionId);
     const rawById = new Map(
@@ -2795,6 +2798,7 @@ export function createApp(config: AttendConfig, suppliedDeps?: AppDeps): Hono {
     knownDirs?: string[];
     defaultNewDir?: string;
     tags?: string[];
+    tagBindingCounts?: Record<string, number>;
     hiddenTags?: string[];
     sessions1h?: number;
     prompts1h?: number;
@@ -2902,6 +2906,7 @@ export function createApp(config: AttendConfig, suppliedDeps?: AppDeps): Hono {
     knownDirs: view.knownDirs,
     defaultNewDir: view.defaultNewDir,
     tags: view.tags,
+    tagBindingCounts: view.tagBindingCounts,
     hiddenTags: view.vaultState?.hiddenTags ?? [],
     sessions1h: view.sessions1h,
     prompts1h: view.prompts1h,
@@ -2948,6 +2953,10 @@ export function createApp(config: AttendConfig, suppliedDeps?: AppDeps): Hono {
       knownDirs: next.knownDirs,
       defaultNewDir: next.defaultNewDir,
       tags: next.tags,
+      tagBindingCounts:
+        JSON.stringify(previous.tagBindingCounts) === JSON.stringify(next.tagBindingCounts)
+          ? undefined
+          : next.tagBindingCounts,
       hiddenTags:
         JSON.stringify(previous.hiddenTags) === JSON.stringify(next.hiddenTags)
           ? undefined
@@ -3188,6 +3197,29 @@ export function createApp(config: AttendConfig, suppliedDeps?: AppDeps): Hono {
   const broadcastLive = () => {
     scheduleLiveProjection();
   };
+  const markTurnFinished = (sessionId: string, endedAt: number): void => {
+    if (endedAt <= (finishedTurnAtBySession.get(sessionId) ?? 0)) return;
+    finishedTurnAtBySession.set(sessionId, endedAt);
+    // Reconnect and /chat/live can read the cache before the next projection runs.
+    if (
+      cachedLiveSnapshot.active.includes(sessionId) &&
+      (cachedLiveSnapshot.startedAt[sessionId] ?? 0) <= endedAt
+    ) {
+      cachedLiveSnapshot.active = cachedLiveSnapshot.active.filter((id) => id !== sessionId);
+      delete cachedLiveSnapshot.startedAt[sessionId];
+      delete cachedLiveSnapshot.lastAssistantAt[sessionId];
+      delete cachedLiveSnapshot.clientSessionIds[sessionId];
+    }
+    scheduleLiveProjection();
+    if (
+      sessionProjectionRunning ||
+      cachedSessionIndexSnapshot.sessions?.some(
+        (session) => session.sessionId === sessionId && session.generating,
+      )
+    ) {
+      scheduleSessionProjection();
+    }
+  };
   scheduleSessionProjection();
   scheduleCommentProjection();
   scheduleLiveProjection();
@@ -3199,15 +3231,16 @@ export function createApp(config: AttendConfig, suppliedDeps?: AppDeps): Hono {
   ): void => {
     if (orchestrator.isDaemon(sessionId)) return;
     const emittedAt = Date.now();
-    const comment = commentByProviderId(sessionId);
-    const pendingComment = clientSessionId ? pendingCommentIds.get(clientSessionId) : undefined;
-    const commentOwner = comment ?? pendingComment ?? null;
-    const isComment = !!commentOwner;
-    const hasQueuedTurns = !!comment && chatQueue.peek(sessionId) !== null;
+    const terminal = event.kind === "result" || event.kind === "error";
     const userPromptEvent =
       event.kind === "user_turn_started" ||
       event.kind === "queued_turn_started" ||
       event.kind === "queued_turn_steered";
+    const comment = commentByProviderId(sessionId, userPromptEvent || terminal);
+    const pendingComment = clientSessionId ? pendingCommentIds.get(clientSessionId) : undefined;
+    const commentOwner = comment ?? pendingComment ?? null;
+    const isComment = !!commentOwner;
+    const hasQueuedTurns = !!comment && chatQueue.peek(sessionId) !== null;
     if (comment) {
       if (userPromptEvent) patchCommentThread(comment.id, { status: "generating" });
       else if (event.kind === "result")
@@ -3289,11 +3322,11 @@ export function createApp(config: AttendConfig, suppliedDeps?: AppDeps): Hono {
       });
     } else if (
       !isComment &&
-      (event.kind === "result" ||
-        event.kind === "error" ||
+      (terminal ||
         (event.kind === "tool_use" &&
           (event.name === "AskUserQuestion" || event.name === "request_user_input")))
     ) {
+      if (terminal) markTurnFinished(sessionId, emittedAt);
       workEvents.record({
         kind: "turn_finished",
         at: emittedAt,
@@ -3412,7 +3445,7 @@ export function createApp(config: AttendConfig, suppliedDeps?: AppDeps): Hono {
     // turn. Once it ends, the lightweight Attend mirror is no longer active.
     if (vendor === "claude" && uiState.get().sessionGoals?.[sid]?.vendor === "claude")
       uiState.patch({ sessionGoals: { [sid]: null } });
-    const comment = commentByProviderId(sid);
+    const comment = commentByProviderId(sid, true);
     if (comment) {
       const willAdvanceQueue = chatQueue.peek(sid) !== null && !chatQueue.parked(sid);
       patchCommentThread(comment.id, { status: willAdvanceQueue ? "generating" : "unread" });
@@ -3464,11 +3497,11 @@ export function createApp(config: AttendConfig, suppliedDeps?: AppDeps): Hono {
   const app = new Hono();
   const runtimePerformance = new RuntimePerformanceMonitor();
   appPerformanceMonitors.set(app, runtimePerformance);
-  let backgroundClosed = false;
   appBackgroundRuntimes.set(app, {
     close() {
       if (backgroundClosed) return;
       backgroundClosed = true;
+      if (commentIndexRefresh) clearImmediate(commentIndexRefresh);
       analyzerSettings.close();
       unsubscribeSessionIndex();
       unsubscribeAutoTags();
@@ -3488,7 +3521,9 @@ export function createApp(config: AttendConfig, suppliedDeps?: AppDeps): Hono {
   const chatDriverError = (c: Context, driver: ChatDriver, error: unknown) => {
     const known = driver.classifyError?.(error) ?? null;
     if (!known) return internalError(c, error);
-    const status = known.code.endsWith("_auth_required") ? 401 : 429;
+    let status: 401 | 404 | 429 = 429;
+    if (known.code === "codex_thread_not_found") status = 404;
+    if (known.code.endsWith("_auth_required")) status = 401;
     return c.json(
       {
         ok: false,
@@ -3699,7 +3734,7 @@ export function createApp(config: AttendConfig, suppliedDeps?: AppDeps): Hono {
         tags,
         engagement,
         sessionStatus,
-        stoppedExternalActiveAt,
+        finishedTurnAtBySession,
         vaultState.sessionTitles,
         vaultState.forkParents,
         vaultState.sessionRunConfigs,
@@ -3710,7 +3745,6 @@ export function createApp(config: AttendConfig, suppliedDeps?: AppDeps): Hono {
   };
   const recordUserMessageSent = (id: string): SessionView | null => {
     engagement.recordUserMessage(id);
-    stoppedExternalActiveAt.delete(id);
     broadcastLive();
     return sessionView(id);
   };
@@ -3755,7 +3789,7 @@ export function createApp(config: AttendConfig, suppliedDeps?: AppDeps): Hono {
     );
     const active = mergeActiveStates(
       ...driverActiveStates(),
-      externalActiveStates(sessions, now, stoppedExternalActiveAt),
+      externalActiveStates(sessions, now, finishedTurnAtBySession),
     ).filter((state) => !hiddenComments.has(state.sessionId));
     const vaultState = uiState.get();
     const stats = buildWorkStats(sessions, now, range, {
@@ -4051,20 +4085,32 @@ export function createApp(config: AttendConfig, suppliedDeps?: AppDeps): Hono {
     return c.json({ ok: true, state });
   });
 
+  const updatedTagCatalog = (opts: { extraTags?: string[]; extraSessionIds?: string[] } = {}) => {
+    pruneHiddenTags();
+    const sessions = config.scopeRoots.length ? visibleSessions() : [];
+    const catalog = scopeTagList(sessions, tags, orchestrator, {
+      ...opts,
+      scopeRoots: config.scopeRoots,
+      scopeId: config.scopeId,
+    });
+    scheduleSessionProjection();
+    return { tags: catalog, tagBindingCounts: tags.bindingCounts(catalog) };
+  };
+
   app.post("/tags", async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as { name?: string };
     const name = typeof body.name === "string" ? body.name : "";
     if (!name.trim()) return c.json({ ok: false, error: "missing tag" }, 400);
     tags.create(name);
     rememberScopeTag(tags, config.scopeRoots, config.scopeId, name);
-    return c.json({ ok: true, tags: visibleTags({ extraTags: [name] }) });
+    return c.json({ ok: true, ...updatedTagCatalog({ extraTags: [name] }) });
   });
 
   app.delete("/tags", (c) => {
     const name = c.req.query("name") ?? "";
     if (!name.trim()) return c.json({ ok: false, error: "missing tag" }, 400);
     tags.delete(name);
-    return c.json({ ok: true, tags: visibleTags() });
+    return c.json({ ok: true, ...updatedTagCatalog() });
   });
 
   app.post("/tags/clear-session-bindings", async (c) => {
@@ -4073,7 +4119,7 @@ export function createApp(config: AttendConfig, suppliedDeps?: AppDeps): Hono {
     if (!name.trim()) return c.json({ ok: false, error: "missing tag" }, 400);
     rememberScopeTag(tags, config.scopeRoots, config.scopeId, name);
     tags.clearSessionBindings(name);
-    return c.json({ ok: true, tags: visibleTags({ extraTags: [name] }) });
+    return c.json({ ok: true, ...updatedTagCatalog({ extraTags: [name] }) });
   });
 
   app.post("/tags/batch", async (c) => {
@@ -4093,14 +4139,14 @@ export function createApp(config: AttendConfig, suppliedDeps?: AppDeps): Hono {
       for (const name of names) rememberScopeTag(tags, config.scopeRoots, config.scopeId, name);
     }
     tags.manageMany(names, body.action);
-    return c.json({ ok: true, tags: visibleTags() });
+    return c.json({ ok: true, ...updatedTagCatalog() });
   });
 
   app.post("/tags/order", async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as { tags?: unknown };
     if (!Array.isArray(body.tags)) return c.json({ ok: false, error: "missing tags" }, 400);
     tags.reorder(body.tags.filter((x): x is string => typeof x === "string"));
-    return c.json({ ok: true, tags: visibleTags() });
+    return c.json({ ok: true, ...updatedTagCatalog() });
   });
 
   app.post("/session/tags", async (c) => {
@@ -4128,7 +4174,7 @@ export function createApp(config: AttendConfig, suppliedDeps?: AppDeps): Hono {
     return c.json({
       ok: true,
       sessionTags: next,
-      tags: visibleTags({ extraSessionIds: [id], extraTags: [...previous, ...next] }),
+      ...updatedTagCatalog({ extraSessionIds: [id], extraTags: [...previous, ...next] }),
     });
   });
 
@@ -4230,10 +4276,7 @@ export function createApp(config: AttendConfig, suppliedDeps?: AppDeps): Hono {
           // never race at the HTTP stream boundary.
           writer.send({ data, id });
         };
-        const timer = setInterval(() => {
-          send(cachedLiveSnapshot);
-          scheduleLiveProjection();
-        }, LIVE_SNAPSHOT_INTERVAL_MS);
+        const timer = setInterval(scheduleLiveProjection, LIVE_SNAPSHOT_INTERVAL_MS);
         (timer as unknown as { unref?: () => void }).unref?.();
         // Install cleanup before the handshake: even that first payload can
         // exceed the budget, and abort must release this subscriber immediately.
@@ -5575,7 +5618,7 @@ export function createApp(config: AttendConfig, suppliedDeps?: AppDeps): Hono {
       !knownActiveToLocalDriver &&
       !!visibleSessions().find((s) => s.sessionId === id && isExternallyActive(s, stoppedAt));
     if (stopped || stoppedExternal) {
-      stoppedExternalActiveAt.set(id, stoppedAt);
+      markTurnFinished(id, stoppedAt);
       // Persist when the provider accepted the interrupt, or when no in-process
       // driver owns an externally stale turn. A rejected live interrupt must
       // remain visibly active instead of being hidden as though it stopped.

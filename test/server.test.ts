@@ -8,6 +8,7 @@ import { gunzipSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ClaudeAnalyzer } from "../src/chat/analyzer/claude.js";
 import type { SessionAnalyzer } from "../src/chat/analyzer/index.js";
+import { classifyCodexError } from "../src/chat/codex/errors.js";
 import { DaemonOrchestrator } from "../src/chat/daemon.js";
 import type {
   ChatDriver,
@@ -30,6 +31,7 @@ import { discoverMemorySources, loadMemoryDocs } from "../src/core/memory.js";
 import type { ModelOption } from "../src/core/model-options.js";
 import { TagStore } from "../src/core/tags.js";
 import type { RawSession } from "../src/core/types.js";
+import { VaultUiStateStore } from "../src/core/ui-state.js";
 import type { ClaudeModelCatalogInspection } from "../src/core/vendor/claude-models.js";
 import { buildSources } from "../src/core/vendor/index.js";
 import type { ProcessCliModelInspection } from "../src/core/vendor/process-cli-models.js";
@@ -2125,16 +2127,33 @@ describe("tag routes", () => {
       await post(app, "/session/tags?session=first", { tags: ["hidden", "visible"] });
       await post(app, "/session/tags?session=outside", { tags: ["hidden"] });
       await post(app, "/vault/ui-state", { hiddenTags: ["hidden"] });
-      await post(app, "/session/tags?session=first", { tags: [] });
+      const remaining = await post(app, "/session/tags?session=first", { tags: [] });
+      expect(await remaining.json()).toMatchObject({ tagBindingCounts: { hidden: 1, visible: 0 } });
       expect(store.list()).toContain("hidden");
+      await vi.waitFor(async () => {
+        const snapshot = await (await app.request("/session-index")).json();
+        expect(snapshot).toMatchObject({
+          sessions: [],
+          hiddenTags: ["hidden"],
+          tagBindingCounts: { hidden: 1, visible: 0 },
+        });
+      });
 
       const cleared = await post(app, "/session/tags?session=outside", { tags: [] });
-      expect(await cleared.json()).toMatchObject({ sessionTags: [], tags: ["visible"] });
+      expect(await cleared.json()).toMatchObject({
+        sessionTags: [],
+        tags: ["visible"],
+        tagBindingCounts: { visible: 0 },
+      });
       expect(store.list()).toEqual(["visible"]);
       expect(store.tagsFor(`scope-id:${config.scopeId}`)).toEqual(["visible"]);
       await vi.waitFor(async () => {
         const snapshot = await (await app.request("/session-index")).json();
-        expect(snapshot).toMatchObject({ tags: ["visible"], hiddenTags: [] });
+        expect(snapshot).toMatchObject({
+          tags: ["visible"],
+          hiddenTags: [],
+          tagBindingCounts: { visible: 0 },
+        });
       });
 
       // Hiding an already-empty tag removes it immediately, including after restart.
@@ -2895,7 +2914,7 @@ describe("session status routes", () => {
 });
 
 describe("external Codex active state", () => {
-  function appWithExternalCodexSession() {
+  function appWithExternalCodexSession(compactTransport = false) {
     const uniq = Math.random().toString(36).slice(2);
     const codexSessions = fs.mkdtempSync(path.join(os.tmpdir(), `attend-test-codex-${uniq}-`));
     const claudeProjects = fs.mkdtempSync(path.join(os.tmpdir(), `attend-test-claude-${uniq}-`));
@@ -2965,6 +2984,7 @@ describe("external Codex active state", () => {
         engine: new ChatEngine(fakeQuery),
         codex,
         orchestrator,
+        compactTransport,
       }),
       calls,
       config,
@@ -3006,6 +3026,51 @@ describe("external Codex active state", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({
       active: expect.arrayContaining(["cx-live"]),
+    });
+  });
+
+  it.each<UiEvent>([
+    { kind: "result", ok: true, text: "" },
+    { kind: "error", message: "Provider failed" },
+  ])("keeps reconnect and the scanner idle after a provider $kind", async (terminal) => {
+    const { app, codex } = appWithExternalCodexSession(true);
+    const sessionId = "cx-live";
+    const startedAt = Date.now() - 10_000;
+    codex.active = [{ sessionId, startedAt, clientSessionId: "client-live" }];
+    codex.emitEvent(sessionId, { kind: "user_turn_started", text: "fix the status dot" });
+    await vi.waitFor(async () => {
+      expect(await (await app.request("/chat/live")).json()).toMatchObject({
+        active: [sessionId],
+        clientSessionIds: { [sessionId]: "client-live" },
+      });
+    });
+
+    codex.finishTurn(sessionId);
+    codex.emitEvent(sessionId, terminal);
+    const reconnect = await app.request("/chat/live-stream?lastEventId=1");
+    const reader = reconnect.body!.getReader();
+    try {
+      const text = await readSseUntil(reader, (text) =>
+        sseJsonMessages(text).some((message) => Array.isArray(message.active)),
+      );
+      expect(sseJsonMessages(text).slice(0, 2)).toMatchObject([
+        { kind: "session_event", sessionId, event: terminal },
+        { active: [], startedAt: {}, lastAssistantAt: {}, clientSessionIds: {} },
+      ]);
+    } finally {
+      await reader.cancel();
+    }
+    // The rollout still has an unmatched task_started even after the cache rebuilds.
+    expect(await (await app.request("/chat/live")).json()).toMatchObject({ active: [] });
+    expect(await (await app.request("/session/view?session=cx-live")).json()).toMatchObject({
+      view: { generating: false },
+    });
+    await vi.waitFor(async () => {
+      expect(await (await app.request("/session-index")).json()).toMatchObject({
+        sessions: expect.arrayContaining([
+          expect.objectContaining({ sessionId, generating: false }),
+        ]),
+      });
     });
   });
 
@@ -3490,6 +3555,60 @@ describe("POST /chat/new + /chat/fork + /chat/send (faked SDK)", () => {
       transcriptIndex,
     };
   }
+
+  it("routes normal and comment deltas without reading the full vault UI state", async () => {
+    const { app, codex, config } = appWithCodexSpy();
+    const uiState = new VaultUiStateStore(config.uiState, config.scopeId, config.workEvents);
+    uiState.patch({
+      commentThreads: {
+        comment: {
+          id: "comment",
+          parentSessionId: "parent",
+          anchorKey: "assistant:1",
+          anchorText: "answer",
+          providerSessionId: "side",
+          vendor: "codex",
+          cwd: os.tmpdir(),
+          createdAt: Date.now(),
+          status: "generating",
+        },
+      },
+    });
+    const side = "side";
+    codex.active = [side, "ordinary"].map((sessionId) => ({ sessionId, startedAt: Date.now() }));
+    const response = await app.request("/chat/live-stream");
+    const reader = response.body?.getReader();
+    if (!reader) throw new Error("missing stream");
+    try {
+      await readSseUntil(reader, (text) => text.includes('"kind":"comment_index"'));
+
+      const getUiState = vi.spyOn(VaultUiStateStore.prototype, "get");
+      try {
+        codex.emitEvent("ordinary", { kind: "assistant_text", text: "regular delta" });
+        codex.emitEvent(side, { kind: "assistant_text", text: "comment delta" });
+        expect(getUiState).not.toHaveBeenCalled();
+      } finally {
+        getUiState.mockRestore();
+      }
+      const text = await readSseUntil(reader, (value) => value.includes("comment delta"));
+      const events = sseJsonMessages(text).filter((message) => message.kind === "session_event");
+      expect(events).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            sessionId: "ordinary",
+            event: { kind: "assistant_text", text: "regular delta" },
+          }),
+          expect.objectContaining({
+            sessionId: side,
+            hasQueuedTurns: false,
+            event: { kind: "assistant_text", text: "comment delta" },
+          }),
+        ]),
+      );
+    } finally {
+      await reader.cancel();
+    }
+  });
 
   it("serves lightweight reading history for chat and comments with stable Pin IDs and intact full history", async () => {
     const { app, config } = appWithCodexSpy();
@@ -5682,6 +5801,28 @@ describe("POST /chat/new + /chat/fork + /chat/send (faked SDK)", () => {
         firstText: "first message after restart",
       }),
     ]);
+    expect(codex.sends).toHaveLength(0);
+  });
+
+  it("reports an unavailable Codex rollout without treating the session as signed out", async () => {
+    const { app, codex } = appWithCodexSpy();
+    const id = "00000000-0000-0000-0000-000000000042";
+    Object.assign(codex, { classifyError: classifyCodexError });
+    vi.spyOn(codex, "get").mockReturnValue(undefined);
+    vi.spyOn(codex, "start").mockRejectedValue(new Error(`no rollout found for thread id ${id}`));
+
+    const res = await app.request(`/chat/send?session=${id}&cwd=${tmp}&vendor=codex`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "continue here" }),
+    });
+
+    expect(res.status).toBe(404);
+    expect(await res.json()).toMatchObject({
+      ok: false,
+      code: "codex_thread_not_found",
+      retryable: false,
+    });
     expect(codex.sends).toHaveLength(0);
   });
 

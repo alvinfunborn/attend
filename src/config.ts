@@ -1,8 +1,9 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { normalizeScopeRoots, scopeIdForRoots } from "./core/scope.js";
+import { canonicalScopePath, normalizeScopeRoots, scopeIdForRoots } from "./core/scope.js";
 import { defaultCodexModelsCachePath } from "./core/vendor/codex-models.js";
 import { defaultCursorStateDbPath } from "./core/vendor/cursor-models.js";
 import {
@@ -25,7 +26,7 @@ export interface AttendConfig {
   scopeId: string;
   /** ~/.claude/projects */
   claudeProjects: string;
-  /** ~/.codex/sessions */
+  /** $CODEX_HOME/sessions, or ~/.codex/sessions when CODEX_HOME is unset. */
   codexSessions: string;
   /** ~/.cursor/projects (native Cursor IDE/CLI transcripts). */
   cursorProjects: string;
@@ -249,6 +250,21 @@ export function resolveConfig(cli: CliInputs): AttendConfig {
   const scopeRoots = normalizeScopeRoots(scopeRootsInput);
 
   const port = Number(cli.port ?? env.ATTEND_PORT ?? file.port ?? defaults.port);
+  const codexSessions = path.resolve(
+    env.ATTEND_CODEX_SESSIONS ??
+      file.codexSessions ??
+      (env.CODEX_HOME?.trim() ? path.join(env.CODEX_HOME, "sessions") : defaults.codexSessions),
+  );
+  let sessionIndex = defaults.sessionIndex;
+  if (!env.ATTEND_SESSION_INDEX) {
+    // A scan leader publishes its whole catalog to every follower. Share the
+    // index only when instances scan the same physical Codex session directory.
+    const codexRoot = canonicalScopePath(codexSessions);
+    if (codexRoot !== canonicalScopePath(defaults.codexSessions)) {
+      const digest = createHash("sha256").update(codexRoot).digest("hex").slice(0, 20);
+      sessionIndex = path.join(path.dirname(sessionIndex), `index-v3-codex-${digest}.sqlite3`);
+    }
+  }
 
   return {
     scopeRoots,
@@ -256,9 +272,7 @@ export function resolveConfig(cli: CliInputs): AttendConfig {
     claudeProjects: path.resolve(
       env.ATTEND_CLAUDE_PROJECTS ?? file.claudeProjects ?? defaults.claudeProjects,
     ),
-    codexSessions: path.resolve(
-      env.ATTEND_CODEX_SESSIONS ?? file.codexSessions ?? defaults.codexSessions,
-    ),
+    codexSessions,
     cursorProjects: path.resolve(
       env.ATTEND_CURSOR_PROJECTS ?? file.cursorProjects ?? defaults.cursorProjects,
     ),
@@ -305,7 +319,7 @@ export function resolveConfig(cli: CliInputs): AttendConfig {
     open: cli.noOpen ? false : defaults.open,
     scanDepth: defaults.scanDepth,
     scanCache: path.resolve(env.ATTEND_SCAN_CACHE ?? defaults.scanCache),
-    sessionIndex: path.resolve(env.ATTEND_SESSION_INDEX ?? defaults.sessionIndex),
+    sessionIndex: path.resolve(env.ATTEND_SESSION_INDEX ?? sessionIndex),
     daemonRegistry: path.resolve(env.ATTEND_DAEMON_REGISTRY ?? defaults.daemonRegistry),
     analysisCache: path.resolve(env.ATTEND_ANALYSIS_CACHE ?? defaults.analysisCache),
     overrides: path.resolve(env.ATTEND_OVERRIDES ?? defaults.overrides),
